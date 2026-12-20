@@ -105,17 +105,54 @@ Rules that do not change:
   happens in the user's signed-in AI Studio session, so no fal key is needed
   for views and no per-view charge applies.
 - The remaining per-view helpers (subject mask, normal maps) and the front
-  image preparation (metric depth and focal length, normals, mask) still use
-  their existing routes unless a local replacement is configured. State
-  plainly in the case report which route produced each input.
+  image preparation (metric depth and focal length, normals, mask) run
+  locally, per the "Helper models: run locally, no paid calls" section
+  below. Record plainly in the case report which local model produced each
+  input.
 - Record the view source in the case manifest as
   `google-ai-studio:gemini-nano-banana-3 (browser)` so a finished case shows
   where its views came from.
-- If the browser route is unavailable (no signed-in AI Studio session), fall
-  back to the fal generation step and say so in the case report; do not stop
-  the case silently.
+- If the browser route is unavailable (no signed-in AI Studio session), stop
+  and report that; do not use a paid endpoint.
 
 ## Everything else
 
 Follow `skills/image-to-sculpt/SKILL.md` for the pipeline itself. This file
 only changes where the generated views come from.
+
+---
+
+## Helper models: run locally, no paid calls
+
+The mask, depth, and normal-map helpers also have a proven local route.
+Do not use a paid endpoint for them.
+
+- Subject masks: BiRefNet (`ZhengPeng7/BiRefNet`), run locally on every
+  image (front photo and each imported view).
+- Front metric depth and focal length: MoGe-3
+  (`microsoft/moge-3-vitl`), run locally on the front photo. If the
+  sparse-refinement kernels do not compile in the local environment, use
+  the base prediction with refinement disabled and record that in the
+  case manifest.
+- Normal maps: Marigold normals (`prs-eth/marigold-normals-v1-1`), run
+  locally on the front photo and each view. Before first use, verify the
+  normal encoding against depth-derived surface normals; the verified
+  convention is camera frame, x right, y up, z toward camera, with no
+  conversion needed.
+
+Wiring into a case:
+
+1. Seed the front image through the pipeline's own front-writing function,
+   passing the local mask, local normals, and local depth. Record the
+   source of each input honestly in the case manifest (model name and
+   that it ran locally).
+2. Import views with their local mask and normal-map sidecar files.
+3. A finished case on this route records zero paid calls. If any stage
+   would fall back to a paid endpoint, stop and report which stage and
+   why instead of calling it.
+
+Verified result on the first full local case: front photo overlap rose
+from 0.658 (silhouettes only, guessed lens) to 0.874 with measured depth,
+focal length, and normals, and the held-out view passed its target at
+0.876. Remaining error came from generated views registering away from
+their requested angles, which registration and screening still catch.
