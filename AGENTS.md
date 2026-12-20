@@ -58,3 +58,64 @@ Blender 5.2+ runs as `blender -b --factory-startup --python scripts/blender/buil
   files); the Blender script and the report depend on them.
 - Keep the distance field exact after every operation (`sdf.consistent` / `sdf.reinit`).
 - No secrets in files or logs. `FAL_KEY` is read from the environment and never printed.
+
+---
+
+## View generation: use Google AI Studio in the user's browser (no fal account needed)
+
+The pipeline in `skills/image-to-sculpt` normally generates its orbit views by
+calling the closed image model behind the fal endpoint
+`google/nano-banana-2.1/edit`. That is the pipeline's only hard external
+dependency and about three quarters of its per-case cost.
+
+A Muse agent working for a user who has Google AI Studio access should
+generate the views in the user's own browser instead:
+
+1. Open Google AI Studio in the user's browser, signed in as the user, at
+   `https://aistudio.google.com/prompts/new_chat?model=gemini-nano-banana-3`
+   (Nano Banana 3). Work in the background where the platform allows it; do
+   not take over the user's screen.
+2. Upload the case's front image (`ref/front.png`) once.
+3. For each angle in the chosen angle set, send one prompt built exactly the
+   way the pipeline builds it: the `PROMPT` template and the `describe(az, el,
+   subject)` text from `skills/image-to-sculpt/scripts/i2s/inputs.py`, with
+   the case's subject phrase. Add one sentence: "Base this only on the
+   original uploaded front photo." Use the standard angle set by default:
+   (45, 0), (-45, 0), (90, 0), (-90, 0), (180, 0), (-135, 0), (0, 30),
+   (180, 30), (-45, 30), plus the held-out view (135, 0), which must stay
+   frozen and unused until the final check, exactly as the pipeline defines
+   it.
+4. Download every generated image from the browser. Rename each file with the
+   pipeline's own `view_name(az, el)` convention (for example `az+045.png`,
+   `az-090.png`, `az180.png`, `az+135.png` for the held-out view,
+   `az+000_hi.png`, `az180_hi.png`, `az-045_hi.png` for the raised-camera
+   views).
+5. Import the renamed files with the pipeline's documented view import
+   command instead of the fal generation step, and continue the case from
+   there: registration and screening, visual hull, fit passes, per-view
+   checks, export, report.
+
+Rules that do not change:
+
+- Generated views are never trusted. Every imported view still goes through
+  the pipeline's registration and screening, which catch left/right swaps and
+  wrong angles, and the held-out view is still generated before fitting and
+  kept frozen.
+- Keep the browser route free of other accounts and keys: the generation
+  happens in the user's signed-in AI Studio session, so no fal key is needed
+  for views and no per-view charge applies.
+- The remaining per-view helpers (subject mask, normal maps) and the front
+  image preparation (metric depth and focal length, normals, mask) still use
+  their existing routes unless a local replacement is configured. State
+  plainly in the case report which route produced each input.
+- Record the view source in the case manifest as
+  `google-ai-studio:gemini-nano-banana-3 (browser)` so a finished case shows
+  where its views came from.
+- If the browser route is unavailable (no signed-in AI Studio session), fall
+  back to the fal generation step and say so in the case report; do not stop
+  the case silently.
+
+## Everything else
+
+Follow `skills/image-to-sculpt/SKILL.md` for the pipeline itself. This file
+only changes where the generated views come from.
