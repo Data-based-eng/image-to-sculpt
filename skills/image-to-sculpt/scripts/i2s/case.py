@@ -407,7 +407,7 @@ def normalise_input(src, long_side=1024):
         raise ValueError(f"long_side must be in [1, {MAX_LONG_SIDE}]")
     check_file_size(src, MAX_IMAGE_BYTES, "input image")
     im = Image.open(src)
-    if im.format not in ALLOWED_IMAGE_FORMATS:
+    if (im.format or "").upper() not in ALLOWED_IMAGE_FORMATS:
         raise ValueError(f"input image format {im.format!r} is not allowed; use one of {ALLOWED_IMAGE_FORMATS}")
     if im.size[0] * im.size[1] > MAX_IMAGE_PIXELS:
         raise ValueError(f"input image has too many pixels: {im.size[0]}x{im.size[1]} (limit {MAX_IMAGE_PIXELS})")
