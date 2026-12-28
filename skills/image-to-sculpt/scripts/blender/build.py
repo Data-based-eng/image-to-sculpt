@@ -39,9 +39,18 @@ def check_image_header(path):
     import struct
     with open(path, "rb") as f:
         head = f.read(1 << 16)
+
+    def need(n, fmt_name):
+        """Length guard: a truncated header refuses with a clean ValueError,
+        never a struct.error from a short unpack."""
+        if len(head) < n:
+            raise ValueError(f"truncated {fmt_name} header: {path} "
+                             f"({len(head)} bytes available, {n} needed)")
+
     fmt, dims = None, None
     if head[:8] == b"\x89PNG\r\n\x1a\n" and head[12:16] == b"IHDR":
         fmt = "PNG"
+        need(24, fmt)
         dims = struct.unpack(">II", head[16:24])
     elif head[:2] == b"\xff\xd8":
         fmt = "JPEG"
@@ -64,14 +73,18 @@ def check_image_header(path):
             i += 2 + seg
     elif head[:4] == b"RIFF" and head[8:12] == b"WEBP":
         fmt = "WEBP"
+        need(20, fmt)
         chunk = head[12:16]
         if chunk == b"VP8X":
+            need(30, fmt)
             dims = (1 + int.from_bytes(head[24:27], "little"),
                     1 + int.from_bytes(head[27:30], "little"))
         elif chunk == b"VP8L":
+            need(25, fmt)
             b = int.from_bytes(head[21:25], "little")
             dims = (1 + (b & 0x3FFF), 1 + ((b >> 14) & 0x3FFF))
         elif chunk == b"VP8 ":
+            need(30, fmt)
             w, h = struct.unpack("<HH", head[26:30])
             dims = (w & 0x3FFF, h & 0x3FFF)
     if fmt is None or fmt not in ALLOWED_IMAGE_FORMATS:
@@ -79,6 +92,8 @@ def check_image_header(path):
                          f"use one of {ALLOWED_IMAGE_FORMATS}")
     if dims is None:
         raise ValueError(f"could not read image dimensions from the header: {path}")
+    if dims[0] <= 0 or dims[1] <= 0:
+        raise ValueError(f"image has zero dimensions: {dims[0]}x{dims[1]} in {path}")
     if dims[0] * dims[1] > MAX_IMAGE_PIXELS:
         raise ValueError(f"image has too many pixels: {dims[0]}x{dims[1]} (limit {MAX_IMAGE_PIXELS})")
     return fmt, dims

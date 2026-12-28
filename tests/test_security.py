@@ -495,6 +495,48 @@ def test_blender_reference_image_prevalidated():
         shutil.rmtree(d, ignore_errors=True)
 
 
+def test_blender_header_zero_dims_and_truncation():
+    """Round 6 nits: zero dimensions are refused, and truncated PNG / VP8 headers
+    refuse with a clean ValueError instead of a struct.error."""
+    import struct
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    src = open(os.path.join(root, "skills", "image-to-sculpt", "scripts", "blender", "build.py")).read()
+    ns = {}
+    start = src.index("MAX_IMAGE_PIXELS")
+    end = src.index("def load_npz_capped", start)
+    exec(src[start:end], ns)
+    check = ns["check_image_header"]
+    d = tempfile.mkdtemp(prefix="i2s_sec_")
+    try:
+        def refuse(name, data):
+            p = os.path.join(d, name)
+            with open(p, "wb") as f:
+                f.write(data)
+            try:
+                check(p)
+            except ValueError:
+                return
+            except Exception as e:
+                raise AssertionError(f"{name}: unclean error {type(e).__name__}: {e}")
+            raise AssertionError(f"{name}: was not refused")
+
+        def png(w, h):
+            return (b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR"
+                    + struct.pack(">II", w, h) + b"\x08\x02\x00\x00\x00" + b"\x00" * 16)
+
+        refuse("zero_w.png", png(0, 48))
+        refuse("zero_h.png", png(64, 0))
+        # a JPEG whose start-of-frame carries zero height (define-number-of-lines shape)
+        refuse("zero_h.jpg", b"\xff\xd8\xff\xc0" + struct.pack(">H", 17) + b"\x08"
+               + struct.pack(">HH", 0, 64) + b"\x03\x01\x22\x00\x02\x11\x01\x03\x11\x01")
+        refuse("trunc.png", png(64, 48)[:20])
+        refuse("trunc_vp8.webp", b"RIFF" + struct.pack("<I", 100) + b"WEBPVP8 " + b"\x00" * 6)
+        refuse("trunc_vp8x.webp", b"RIFF" + struct.pack("<I", 100) + b"WEBPVP8X" + b"\x00" * 8)
+        return "zero dimensions refused; truncated headers refuse with ValueError"
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def test_atomic_save_leaves_no_tmp_and_valid_json():
     d = tempfile.mkdtemp(prefix="i2s_sec_")
     try:
