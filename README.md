@@ -172,7 +172,7 @@ python3 tests/run_tests.py           # fast tests (~1 min)
 python3 tests/run_tests.py --slow    # + the end-to-end pipeline
 ```
 
-CI (`.github/workflows/checks.yml`) runs both on Linux without fal, Blender or ffmpeg.
+There is no continuous integration workflow in this repository; run the tests locally as above. The fast tests need no fal key, Blender, or ffmpeg.
 
 ## Layout
 

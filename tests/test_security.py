@@ -124,6 +124,192 @@ def test_imagine_is_disabled_and_makes_no_paid_call():
     return "imagine disabled, no unguarded paid call"
 
 
+def test_no_upload_or_spend_without_opt_in():
+    """Regression for round 2 item 1: with FAL_KEY set but no --allow-spend opt-in,
+    prep must run offline and neither upload nor call may happen; the operator
+    clamp must then cap the effective budget once spending IS opted in."""
+    d = tempfile.mkdtemp(prefix="i2s_sec_")
+    old_key = os.environ.get("FAL_KEY")
+    os.environ["FAL_KEY"] = "test-key-not-real"
+    calls = {"upload": 0, "submit": 0}
+
+    class FakeClient:
+        def upload_file(self, path):
+            calls["upload"] += 1
+            return "https://v3.fal.media/fake"
+
+        def submit(self, endpoint, arguments=None):
+            calls["submit"] += 1
+            raise AssertionError("submit must not be reached in this test")
+
+    try:
+        import fal_client  # noqa: F401  (only its presence matters; it is never used)
+    except ImportError:
+        # inject a stand-in module so falio._client() can return the fake
+        import sys
+        import types
+        sys.modules["fal_client"] = types.SimpleNamespace()
+    import i2s.falio as F
+    orig_client = F._client
+    F._client = lambda: FakeClient()
+    try:
+        assert F.have_key() and not F.spend_allowed() and not F.online()
+        case = _make_case(d)
+        # an alpha cut-out makes prep fully offline-capable
+        Image.new("RGBA", (64, 48), (180, 120, 90, 255)).save(
+            os.path.join(d, "alpha_src.png"))
+        src = os.path.join(d, "alpha_src.png")
+        im = Image.open(src).convert("RGBA")
+        arr = np.array(im)
+        arr[10:40, 10:50, 3] = 0
+        Image.fromarray(arr).save(case.p("ref", "alpha_mask.png"))
+        from i2s.inputs import prep
+        prep(case)  # must not raise, must not upload, must not spend
+        assert calls == {"upload": 0, "submit": 0}, calls
+        assert case.fal_spent() == 0.0
+        assert json.load(open(case.cfg_path)).get("fal", []) == []
+        # direct upload / call attempts are refused without the opt-in
+        for fn in (lambda: F.upload(case.p("ref", "front.png"), case),
+                   lambda: F.call(case, "fal-ai/moge-3", {}, "probe")):
+            try:
+                fn()
+            except F.SpendNotAllowed:
+                pass
+            else:
+                raise AssertionError("spend without opt-in was not refused")
+        assert calls == {"upload": 0, "submit": 0}, calls
+        # with opt-in, the operator clamp caps the effective budget, and a planned
+        # spend above the clamp is refused BEFORE any upload
+        F.enable_spend(limit=0.01)
+        assert F.spend_allowed() and F.effective_budget(case) == 0.01
+        try:
+            F.check_budget(case, 0.02, "probe")
+        except F.BudgetError:
+            pass
+        else:
+            raise AssertionError("operator clamp was not applied")
+        assert calls == {"upload": 0, "submit": 0}, calls
+        return "no upload or spend without opt-in; clamp checked before upload"
+    finally:
+        F._client = orig_client
+        F._SPEND["allowed"] = False
+        F._SPEND["limit"] = None
+        if old_key is None:
+            os.environ.pop("FAL_KEY", None)
+        else:
+            os.environ["FAL_KEY"] = old_key
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_new_case_rejects_preseeded_symlink():
+    d = tempfile.mkdtemp(prefix="i2s_sec_")
+    try:
+        outside = os.path.join(d, "outside")
+        os.makedirs(outside)
+        root = os.path.join(d, "case")
+        os.makedirs(root)
+        os.symlink(outside, os.path.join(root, "ref"))
+        src = os.path.join(d, "in.png")
+        Image.new("RGB", (64, 48), (180, 120, 90)).save(src)
+        try:
+            new_case(root, src, subject="thing")
+        except (ValueError, SystemExit):
+            pass
+        else:
+            raise AssertionError("pre-seeded symlinked ref directory was accepted")
+        assert not os.path.exists(os.path.join(outside, "front.png"))
+        assert not os.path.exists(os.path.join(outside, "case.json"))
+        return "new_case refuses a pre-seeded symlinked subdirectory"
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_download_redirect_scheme_and_narrow_allowlist():
+    # broad Google suffixes from round 1 are gone; only the exact storage host stays
+    for bad in ("https://storage.googleapis.com.evil.com/x", "https://foo.googleapis.com/x",
+                "https://bar.googleusercontent.com/x", "https://storage.googleapis.com@evil.com/x"):
+        try:
+            falio.download(bad, "/tmp/never-downloaded-i2s")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"download not refused: {bad}")
+    # the redirect handler must refuse an https -> http downgrade before following it
+    handler = falio._CheckedRedirectHandler()
+    try:
+        handler.redirect_request(None, None, 302, "Found", {}, "http://v3.fal.media/x")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("https -> http redirect downgrade was not refused")
+    return "redirect scheme re-checked; Google allowlist narrowed to the exact storage host"
+
+
+def test_settings_inputs_validated():
+    d = tempfile.mkdtemp(prefix="i2s_sec_")
+    try:
+        case = _make_case(d)
+        good = json.load(open(case.cfg_path))
+        for bad_settings in ({"generate_views": "yes"}, {"view_set": "everything"},
+                             {"fit_scale": -1}, {"fit_scale": "big"},
+                             {"plan": [["delete", None]]}, {"plan": [["fit", "everything"]]},
+                             {"plan": [["cut", "sideways"]]}, {"res": 8192}, {"hull_res": 8192}):
+            cfg = json.loads(json.dumps(good))
+            cfg["settings"].update(bad_settings)
+            json.dump(cfg, open(case.cfg_path, "w"))
+            try:
+                Case(case.root)
+            except (ValueError, SystemExit):
+                pass
+            else:
+                raise AssertionError(f"bad settings accepted: {bad_settings}")
+        return "generate_views, view_set, plan, fit_scale and grid resolutions validated"
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_voxel_total_and_npz_uncompressed_caps():
+    from i2s.case import MAX_VOXELS, check_npz_uncompressed
+    from i2s.sdf import Field
+    try:
+        Field(np.zeros((100, 100, 7000), np.float32), (0, 0, 0), 0.01)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("oversized voxel grid was accepted")
+    assert 100 * 100 * 7000 > MAX_VOXELS
+    d = tempfile.mkdtemp(prefix="i2s_sec_")
+    try:
+        path = os.path.join(d, "big.npz")
+        np.savez_compressed(path, a=np.zeros(200_000_000, np.uint8))  # ~200 MB of zeros, tiny compressed
+        assert os.path.getsize(path) < 5 * 1024 * 1024
+        try:
+            check_npz_uncompressed(path, cap=64 * 1024 * 1024)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("npz uncompressed expansion was not capped")
+        return "voxel-total cap and npz uncompressed cap enforced"
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_image_format_allowlist():
+    d = tempfile.mkdtemp(prefix="i2s_sec_")
+    try:
+        src = os.path.join(d, "in.bmp")
+        Image.new("RGB", (64, 48), (180, 120, 90)).save(src)  # BMP is not on the allowlist
+        try:
+            new_case(os.path.join(d, "case"), src, subject="thing")
+        except (ValueError, SystemExit):
+            pass
+        else:
+            raise AssertionError("BMP input was accepted")
+        return "non-allowlisted image format refused"
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def test_atomic_save_leaves_no_tmp_and_valid_json():
     d = tempfile.mkdtemp(prefix="i2s_sec_")
     try:

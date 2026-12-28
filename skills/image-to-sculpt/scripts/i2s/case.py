@@ -29,9 +29,29 @@ from . import geom as G
 MAX_IMAGE_PIXELS = 40_000_000
 MAX_IMAGE_BYTES = 50 * 1024 * 1024
 MAX_NPZ_BYTES = 256 * 1024 * 1024
+MAX_NPZ_UNCOMPRESSED_BYTES = 512 * 1024 * 1024
 MAX_LONG_SIDE = 4096
+MAX_GRID_RES = 1024
+MAX_VOXELS = 64_000_000
+ALLOWED_IMAGE_FORMATS = ("PNG", "JPEG", "WEBP")
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_+\-.]*$")
 Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+
+
+def check_npz_uncompressed(path, cap=MAX_NPZ_UNCOMPRESSED_BYTES):
+    """Cap the UNCOMPRESSED size of an .npz before np.load decompresses it.
+
+    A small compressed file can expand to gigabytes (a zip bomb); the member sizes
+    recorded in the zip directory give the true uncompressed total up front.
+    """
+    import zipfile
+    try:
+        with zipfile.ZipFile(path) as z:
+            total = sum(info.file_size for info in z.infolist())
+    except (zipfile.BadZipFile, OSError):
+        return  # not a zip npz: np.load will report the problem itself
+    if total > cap:
+        raise ValueError(f"npz {path} expands to {total} bytes uncompressed (limit {cap})")
 
 ASPECTS = {"21:9": 21 / 9, "16:9": 16 / 9, "3:2": 1.5, "4:3": 4 / 3, "5:4": 1.25, "1:1": 1.0, "4:5": 0.8,
            "3:4": 0.75, "2:3": 2 / 3, "9:16": 9 / 16}
@@ -177,8 +197,36 @@ class Case:
         if not _is_number(budget) or not (0 <= float(budget) <= 1000):
             raise ValueError("case.json: settings.budget_usd must be a finite number in [0, 1000]")
         for key in ("res", "hull_res"):
-            if key in settings and (not isinstance(settings[key], int) or not (1 <= settings[key] <= 8192)):
-                raise ValueError(f"case.json: settings.{key} must be an integer in [1, 8192]")
+            if key in settings and (not isinstance(settings[key], int) or isinstance(settings[key], bool)
+                                    or not (1 <= settings[key] <= MAX_GRID_RES)):
+                raise ValueError(f"case.json: settings.{key} must be an integer in [1, {MAX_GRID_RES}]; "
+                                 f"the voxel-total cap of {MAX_VOXELS} is also enforced when a grid is built")
+        if "generate_views" in settings and not isinstance(settings["generate_views"], bool):
+            raise ValueError("case.json: settings.generate_views must be true or false")
+        if "view_set" in settings and settings["view_set"] not in ("minimal", "standard", "full"):
+            raise ValueError("case.json: settings.view_set must be 'minimal', 'standard' or 'full'")
+        if "fit_scale" in settings and (not _is_number(settings["fit_scale"])
+                                        or not (0 < float(settings["fit_scale"]) <= 4)):
+            raise ValueError("case.json: settings.fit_scale must be a finite number in (0, 4]")
+        if "symmetry" in settings and settings["symmetry"] not in ("auto", "on", "off"):
+            raise ValueError("case.json: settings.symmetry must be 'auto', 'on' or 'off'")
+        if "plan" in settings and settings["plan"] is not None:
+            plan = settings["plan"]
+            if not isinstance(plan, list) or len(plan) > 64:
+                raise ValueError("case.json: settings.plan must be a list of at most 64 steps")
+            fit_stages = ("forms", "surface", "detail", "polish", "focus")
+            for step in plan:
+                if (not isinstance(step, (list, tuple)) or len(step) != 2
+                        or step[0] not in ("fit", "cut", "smooth")):
+                    raise ValueError("case.json: settings.plan steps must be [operation, argument] "
+                                     "with operation 'fit', 'cut' or 'smooth'")
+                op, arg = step
+                if op == "fit" and arg not in fit_stages:
+                    raise ValueError(f"case.json: settings.plan fit argument must be one of {fit_stages}")
+                if op == "cut" and arg not in ("front", "all", None):
+                    raise ValueError("case.json: settings.plan cut argument must be 'front', 'all' or null")
+                if op == "smooth" and arg is not None:
+                    raise ValueError("case.json: settings.plan smooth argument must be null")
         views = cfg.get("views") or {}
         if not isinstance(views, dict):
             raise ValueError("case.json: views must be an object")
@@ -275,6 +323,7 @@ class Case:
         if self._front is None:
             path = self.p("ref", "front.npz")
             check_file_size(path, MAX_NPZ_BYTES, "front.npz")
+            check_npz_uncompressed(path)
             self._front = dict(np.load(path))
         return self._front
 
@@ -327,6 +376,7 @@ class Case:
     def mesh(self):
         path = self.p("build", "mesh.npz")
         check_file_size(path, MAX_NPZ_BYTES, "mesh.npz")
+        check_npz_uncompressed(path)
         z = np.load(path)
         return z["verts"].astype(float), z["faces"].astype(np.int64)
 
@@ -357,6 +407,8 @@ def normalise_input(src, long_side=1024):
         raise ValueError(f"long_side must be in [1, {MAX_LONG_SIDE}]")
     check_file_size(src, MAX_IMAGE_BYTES, "input image")
     im = Image.open(src)
+    if im.format not in ALLOWED_IMAGE_FORMATS:
+        raise ValueError(f"input image format {im.format!r} is not allowed; use one of {ALLOWED_IMAGE_FORMATS}")
     if im.size[0] * im.size[1] > MAX_IMAGE_PIXELS:
         raise ValueError(f"input image has too many pixels: {im.size[0]}x{im.size[1]} (limit {MAX_IMAGE_PIXELS})")
     im.load()
@@ -400,16 +452,29 @@ def new_case(path, image, subject=None, kind="auto", long_side=1024, budget=4.0)
         raise ValueError(f"invalid input image name {image!r}")
     if os.path.exists(os.path.join(root, "case.json")):
         raise SystemExit(f"{root} already has a case.json; pick a new folder")
+
+    def inside(path, what="path"):
+        """Same realpath containment as Case.p, for case creation: a pre-seeded
+        symlinked subdirectory (for example ref -> /somewhere/else) must not let a
+        creation write land outside the new case root."""
+        real = os.path.realpath(path)
+        if os.path.commonpath([real, root]) != root:
+            raise ValueError(f"new case {what} escapes the case root: {path!r} resolves to {real!r}")
+        return path
+
     for d in ("input", "ref/raw", "views/raw", "parts", "build/steps", "checks", "blender/frames", "out"):
-        os.makedirs(os.path.join(root, d), exist_ok=True)
-    dst = os.path.join(root, "input", base)
-    if os.path.commonpath([os.path.realpath(dst), root]) != root:
-        raise ValueError("input destination escapes the case root")
+        target = os.path.join(root, d)
+        # check BEFORE creating or writing through the path, and again after
+        inside(target, "directory")
+        os.makedirs(target, exist_ok=True)
+        inside(target, "directory")
+    dst = inside(os.path.join(root, "input", base), "input destination")
     shutil.copy2(image, dst)
     img, alpha, aspect, pad = normalise_input(dst, long_side)
-    img.save(os.path.join(root, "ref", "front.png"))
+    img.save(inside(os.path.join(root, "ref", "front.png"), "front image"))
     if alpha is not None:
-        Image.fromarray(alpha.astype(np.uint8) * 255).save(os.path.join(root, "ref", "alpha_mask.png"))
+        Image.fromarray(alpha.astype(np.uint8) * 255).save(
+            inside(os.path.join(root, "ref", "alpha_mask.png"), "alpha mask"))
     W, H = img.size
     src = Image.open(dst)
     cfg = {
@@ -424,11 +489,11 @@ def new_case(path, image, subject=None, kind="auto", long_side=1024, budget=4.0)
         "fal": [],
         "status": {"new": now()},
     }
-    atomic_write_json(os.path.join(root, "case.json"), cfg)
+    atomic_write_json(inside(os.path.join(root, "case.json"), "case.json"), cfg)
     for t in ("CONTRACT.md", "acceptance.json"):
         s = os.path.join(TEMPLATES, t)
         if os.path.exists(s):
             txt = open(s).read().replace("{{SUBJECT}}", subject or "the subject").replace(
                 "{{INPUT}}", os.path.basename(image)).replace("{{SHA256}}", cfg["input"]["sha256"])
-            atomic_write_text(os.path.join(root, t), txt)
+            atomic_write_text(inside(os.path.join(root, t), "template output"), txt)
     return Case(root)

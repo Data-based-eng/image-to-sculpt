@@ -26,6 +26,9 @@ MAX_PLY_BYTES = 256 * 1024 * 1024
 def _open_image_capped(path):
     check_file_size(path, MAX_IMAGE_BYTES, "image")
     im = Image.open(path)
+    from .case import ALLOWED_IMAGE_FORMATS
+    if im.format not in ALLOWED_IMAGE_FORMATS:
+        raise ValueError(f"image format {im.format!r} is not allowed; use one of {ALLOWED_IMAGE_FORMATS}")
     if im.size[0] * im.size[1] > MAX_IMAGE_PIXELS:
         raise ValueError(f"image has too many pixels: {im.size[0]}x{im.size[1]} (limit {MAX_IMAGE_PIXELS})")
     return im
@@ -89,7 +92,8 @@ def largest_blob(m):
 
 
 def sam_mask(case, path_png, prompt, out_png, raw):
-    r = falio.call(case, "fal-ai/sam-3-1/image", {"image_url": falio.upload(path_png), "prompt": prompt},
+    falio.check_budget(case, falio.PRICE["fal-ai/sam-3-1/image"], f"sam-3 '{prompt}'")
+    r = falio.call(case, "fal-ai/sam-3-1/image", {"image_url": falio.upload(path_png, case), "prompt": prompt},
                    f"sam-3 '{prompt}' on {os.path.basename(path_png)}", raw, LOCK)
     masks = r.get("masks") or ([r["image"]] if r.get("image") else [])
     if not masks:
@@ -117,20 +121,29 @@ def prep(case, select=None, restyle=False, fov_deg=40.0):
         orig = case.p("ref", "front_original.png")
         if not os.path.exists(orig):
             Image.open(front).save(orig)
+        falio.check_budget(case, falio.PRICE["google/nano-banana-2.1/edit"], "restyle drawing -> 3D render")
         r = falio.call(case, "google/nano-banana-2.1/edit", {
             "prompt": f"Turn this into a clean 3D render of the same {case.subject}: the same pose, proportions, "
                       "silhouette and details, a solid sculpted form with clear shading, plain light grey seamless "
                       "studio background, soft studio lighting, whole subject in frame with margin, no text.",
-            "image_urls": [falio.upload(orig)], "aspect_ratio": case.cfg["work"]["aspect"], "resolution": "1K",
+            "image_urls": [falio.upload(orig, case)], "aspect_ratio": case.cfg["work"]["aspect"], "resolution": "1K",
             "num_images": 1, "output_format": "png"}, "restyle drawing -> 3D render",
             os.path.join(raw, "restyle.json"))
         falio.download(r["images"][0]["url"], os.path.join(raw, "restyle.png"))
         Image.open(os.path.join(raw, "restyle.png")).convert("RGB").resize((W, H), Image.LANCZOS).save(front)
-    online = falio.have_key()
+    # A key alone is not enough: without this invocation's --allow-spend opt-in,
+    # prep runs fully offline (alpha mask / local maps) and spends nothing.
+    online = falio.online()
     out = {}
     jobs = {}
     if online:
-        url = falio.upload(front)
+        planned = falio.PRICE["fal-ai/moge-3"] + falio.PRICE["fal-ai/marigold-v2"]
+        if select:
+            planned += falio.PRICE["fal-ai/sam-3-1/image"]
+        elif not os.path.exists(case.p("ref", "alpha_mask.png")):
+            planned += falio.PRICE["fal-ai/birefnet/v2"]
+        falio.check_budget(case, planned, "prep front maps")
+        url = falio.upload(front, case, "prep front maps")
         with cf.ThreadPoolExecutor(3) as ex:
             if select:
                 jobs["mask"] = ex.submit(sam_mask, case, front, select, os.path.join(raw, "select_mask.png"),
@@ -285,7 +298,9 @@ def _helpers(case, name):
     W, H = case.size
     img = case.p("views", f"{name}.png")
     raw = case.p("views", "raw", mk=True)
-    url = falio.upload(img)
+    falio.check_budget(case, falio.PRICE["fal-ai/birefnet/v2"] + falio.PRICE["fal-ai/marigold-v2"],
+                       f"mask and normals {name}")
+    url = falio.upload(img, case, f"mask and normals {name}")
     with cf.ThreadPoolExecutor(2) as ex:
         jm = ex.submit(falio.call, case, "fal-ai/birefnet/v2", {"image_url": url, "output_mask": True},
                        f"mask {name}", os.path.join(raw, f"{name}_birefnet.json"), LOCK)
@@ -329,7 +344,10 @@ def generate(case, angle_set="standard", angles=None, holdout=True, workers=4):
     todo = [t for t in todo if view_name(t[0], t[1]) not in case.cfg.get("views", {})]
     if not todo:
         return []
-    url = falio.upload(case.p("ref", "front.png"))
+    per_view = (falio.PRICE["google/nano-banana-2.1/edit"] + falio.PRICE["fal-ai/birefnet/v2"]
+                + falio.PRICE["fal-ai/marigold-v2"])
+    falio.check_budget(case, per_view * len(todo), "generate views")
+    url = falio.upload(case.p("ref", "front.png"), case, "generate views")
     done = []
     with cf.ThreadPoolExecutor(workers) as ex:
         futs = {ex.submit(_gen_one, case, url, az, el, role): (az, el) for az, el, role in todo}
@@ -391,7 +409,7 @@ def import_views(case, folder, holdout=None):
             Image.fromarray(largest_blob(m).astype(np.uint8) * 255).save(case.p("views", f"{name}_mask.png"))
         if os.path.exists(nfile):
             Image.open(nfile).convert("RGB").resize((W, H)).save(case.p("views", f"{name}_normals.png"))
-        if (not have_mask or not os.path.exists(nfile)) and falio.have_key():
+        if (not have_mask or not os.path.exists(nfile)) and falio.online():
             _helpers(case, name)
         case.cfg.setdefault("views", {})[name] = {
             "requested": {"az": az, "el": el}, "source": f"import {os.path.basename(folder)}/{f}",
