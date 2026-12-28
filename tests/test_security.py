@@ -412,10 +412,12 @@ def test_case_internal_open_refuses_disallowed_format():
             assert "not allowed" in str(e), str(e)
         else:
             raise AssertionError("disallowed format reached the decoder through maps.View")
-        # and no bare Image.open remains outside the checked opener itself
+        # and no bare Image.open remains outside the checked opener itself,
+        # scanned across the WHOLE scripts tree (package, top-level script, Blender)
         import glob
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        for f in glob.glob(os.path.join(root, "skills", "image-to-sculpt", "scripts", "i2s", "*.py")):
+        scripts = os.path.join(root, "skills", "image-to-sculpt", "scripts")
+        for f in glob.glob(os.path.join(scripts, "**", "*.py"), recursive=True):
             src = open(f).read()
             if os.path.basename(f) == "case.py":
                 assert src.count("Image.open(") == 1, "case.py may open images only inside open_image_checked"
@@ -442,6 +444,55 @@ def test_voxel_total_overflow_refuses_cleanly():
             raise AssertionError("extreme dimensions were not refused")
     assert check_voxel_total((10, 10, 10)) == 1000
     return "voxel-total product uses unbounded integers and refuses cleanly"
+
+
+def test_blender_reference_image_prevalidated():
+    """Round 5 LOW: the job reference image is validated on both sides before
+    Blender loads it: the film job and runner through the checked opener, and
+    the Blender script through its local header checker."""
+    import struct
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    build_path = os.path.join(root, "skills", "image-to-sculpt", "scripts", "blender", "build.py")
+    src = open(build_path).read()
+    assert src.index("check_image_header(JOB[") < src.index("bpy.data.images.load"), \
+        "Blender loads the reference before validating it"
+    # exercise the Blender-side checker without bpy by extracting it
+    ns = {}
+    start = src.index("MAX_IMAGE_PIXELS")
+    end = src.index("def load_npz_capped", start)
+    exec(src[start:end], ns)
+    check = ns["check_image_header"]
+    d = tempfile.mkdtemp(prefix="i2s_sec_")
+    try:
+        good = os.path.join(d, "ref.png")
+        Image.new("RGB", (64, 48), (1, 2, 3)).save(good)
+        fmt, dims = check(good)
+        assert fmt == "PNG" and dims == (64, 48), (fmt, dims)
+        bad = os.path.join(d, "ref.bmp")
+        Image.new("RGB", (64, 48), (1, 2, 3)).save(bad)
+        try:
+            check(bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Blender-side checker accepted a BMP reference")
+        huge = os.path.join(d, "huge.png")
+        with open(huge, "wb") as f:  # a header claiming 10000x5000 = 50M pixels
+            f.write(b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR"
+                    + struct.pack(">II", 10000, 5000) + b"\x08\x02\x00\x00\x00" + b"\x00" * 16)
+        try:
+            check(huge)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Blender-side checker accepted an oversized reference")
+        # library side: film.job and film.run_blender validate through the opener
+        from i2s import film
+        fsrc = inspect.getsource(film.job) + inspect.getsource(film.run_blender)
+        assert fsrc.count("open_image_checked") >= 2, "film job/runner do not both pre-validate the reference"
+        return "reference image pre-validated in the film job, the runner, and the Blender script"
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
 
 
 def test_atomic_save_leaves_no_tmp_and_valid_json():
