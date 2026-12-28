@@ -2,7 +2,7 @@
 """image-to-sculpt CLI: one image of any subject -> a recorded, measured 3D sculpt in Blender.
 
   i2s.py doctor                                  check Python packages, Blender, ffmpeg, FAL_KEY (never printed)
-  i2s.py imagine OUT.png "an idea"               an input image from text (idea-only requests)
+  i2s.py imagine OUT.png "an idea"               DISABLED (it bypassed the fal budget guard; supply an input image instead)
   i2s.py new CASE --input IMG [--subject TEXT]   scaffold a case (input copied, sha256, padded working image)
   i2s.py prep CASE [--select TEXT] [--restyle]   front maps: mask, metric depth + focal length, normals
   i2s.py views CASE [--set standard]             generated views (+ masks, normals); or --import DIR
@@ -33,7 +33,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from i2s import falio  # noqa: E402
-from i2s.case import Case, new_case  # noqa: E402
+from i2s.case import Case, atomic_write_json, new_case, validate_tag  # noqa: E402
 
 
 def say(*a):
@@ -52,7 +52,7 @@ def cmd_doctor(a):
     from i2s.film import find_blender
     b = find_blender()
     if b:
-        v = subprocess.run([b, "-b", "--version"], capture_output=True, text=True).stdout.splitlines()
+        v = subprocess.run([b, "-b", "--version"], capture_output=True, text=True, timeout=30).stdout.splitlines()
         say(f"  ok   blender {v[0] if v else b}")
     else:
         say("  MISSING blender (set $BLENDER): needed for `blender` and `film`")
@@ -108,6 +108,8 @@ def cmd_register(a):
     c = Case(a.case)
     V, Fc = c.mesh()
     for n in a.views or c.views(("train", "holdout")):
+        from i2s.case import validate_name
+        validate_name(n, "view name")
         if c.cfg["views"][n]["role"] == "holdout" and not a.include_holdout:
             continue
         vw = MP.View(c, n, 1.0)
@@ -141,8 +143,8 @@ def cmd_check(a):
     V, Fc = c.mesh()
     vs = MP.load_views(c, a.scale)
     res, maps = MP.evaluate(V, Fc, vs, want_maps=True)
-    tag = a.tag or f"{c.n_steps():04d}"
-    json.dump(res, open(c.p("checks", f"metrics_{tag}.json"), "w"), indent=1)
+    tag = validate_tag(a.tag) if a.tag else f"{c.n_steps():04d}"
+    atomic_write_json(c.p("checks", f"metrics_{tag}.json"), res)
     out = MP.sheet(vs, res, maps, c.p("checks", f"sheet_{tag}.png"), f"check {tag}")
     for k in ("train_mean", "holdout_mean"):
         if k in res:
@@ -178,6 +180,8 @@ def cmd_report(a):
 
 def run_all(c, log=say, quick=False):
     from i2s import film, fit, hull, inputs, report
+    # Validate the case file before prep or views can upload a photo or spend against the budget.
+    c.validate()
     st = c.cfg.get("status", {})
     t0 = time.time()
     if "prep" not in st:

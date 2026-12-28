@@ -1,6 +1,6 @@
-numpy
-scipy
-scikit-image
-Pillow
-fal-client
-matplotlib
+numpy==2.5.5
+scipy==1.18.1
+scikit-image==0.26.0
+Pillow==13.0.0
+fal-client==1.1.1
+matplotlib==3.11.2

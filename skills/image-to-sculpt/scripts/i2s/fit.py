@@ -439,11 +439,13 @@ def finish(case, taubin_it=12, log=print):
     V, Fc = fd.mesh()
     A, deg = G.adjacency(G.edges_of(Fc), len(V))
     V = G.taubin(V, A, deg, it=taubin_it)
-    np.savez_compressed(case.p("build", "final_mesh.npz"), verts=V.astype(np.float32), faces=Fc.astype(np.int32))
+    from .case import _savez_atomic
+    _savez_atomic(case.p("build", "final_mesh.npz"), verts=V.astype(np.float32), faces=Fc.astype(np.int32))
     res, maps = MP.evaluate(V, Fc, MP.load_views(case, 0.5), want_maps=True)
     case.write_step(V, Fc, "finish: smooth facets", "finish", {"metrics": {k: v for k, v in res.items()
                                                                             if k.endswith("_mean") or k == "front"}})
-    json.dump(res, open(case.p("checks", "metrics_final.json"), "w"), indent=1)
+    from .case import atomic_write_json
+    atomic_write_json(case.p("checks", "metrics_final.json"), res)
     MP.sheet(MP.load_views(case, 0.5), res, maps, case.p("checks", "sheet_final.png"), "final sculpt against every map")
     write_obj(case.p("out", "sculpt.obj", mk=True), V, Fc)
     write_stl(case.p("out", "sculpt.stl"), V, Fc)

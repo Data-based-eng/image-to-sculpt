@@ -15,24 +15,41 @@ from PIL import Image
 from scipy import ndimage as ndi
 
 from . import falio
-from .case import normalise_input, safe_label
+from .case import (MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS, _savez_atomic, check_file_size,
+                   normalise_input, safe_label, validate_name)
 
 LOCK = threading.Lock()
+MAX_PLY_VERTICES = 5_000_000
+MAX_PLY_BYTES = 256 * 1024 * 1024
+
+
+def _open_image_capped(path):
+    check_file_size(path, MAX_IMAGE_BYTES, "image")
+    im = Image.open(path)
+    if im.size[0] * im.size[1] > MAX_IMAGE_PIXELS:
+        raise ValueError(f"image has too many pixels: {im.size[0]}x{im.size[1]} (limit {MAX_IMAGE_PIXELS})")
+    return im
 
 # ----------------------------------------------------------------------------- decoding helpers
 
 
 def read_ply(path):
     """minimal binary/ascii PLY vertex reader -> dict of float arrays (x, y, z, nx, ny, nz, ...)"""
+    check_file_size(path, MAX_PLY_BYTES, "PLY file")
     with open(path, "rb") as f:
         head, props, n, fmt = [], [], 0, "binary_little_endian"
-        while True:
-            line = f.readline().decode("ascii", "ignore").strip()
+        for _header_line in range(10000):
+            line = f.readline()
+            if not line:
+                raise ValueError("PLY file ended before end_header")
+            line = line.decode("ascii", "ignore").strip()
             head.append(line)
             if line.startswith("format"):
                 fmt = line.split()[1]
             elif line.startswith("element vertex"):
                 n = int(line.split()[2])
+                if n < 0 or n > MAX_PLY_VERTICES:
+                    raise ValueError(f"PLY vertex count {n} exceeds the limit of {MAX_PLY_VERTICES}")
                 cur = "vertex"
             elif line.startswith("element"):
                 cur = line.split()[1]
@@ -51,14 +68,14 @@ def read_ply(path):
 
 
 def mask_png(path, size):
-    im = Image.open(path)
+    im = _open_image_capped(path)
     a = np.asarray(im.convert("RGBA"))
     m = a[..., 3] if (a[..., 3] < 250).mean() > 0.01 else np.asarray(im.convert("L"))
     return np.asarray(Image.fromarray(m).resize(size, Image.BILINEAR)) > 127
 
 
 def normals_png(path, size):
-    a = np.asarray(Image.open(path).convert("RGB").resize(size, Image.BILINEAR)).astype(np.float32)
+    a = np.asarray(_open_image_capped(path).convert("RGB").resize(size, Image.BILINEAR)).astype(np.float32)
     n = a / 127.5 - 1.0
     return n / np.maximum(np.linalg.norm(n, axis=-1, keepdims=True), 1e-6)
 
@@ -77,7 +94,7 @@ def sam_mask(case, path_png, prompt, out_png, raw):
     masks = r.get("masks") or ([r["image"]] if r.get("image") else [])
     if not masks:
         raise RuntimeError(f"SAM-3 found nothing for '{prompt}'")
-    W, H = Image.open(path_png).size
+    W, H = _open_image_capped(path_png).size
     acc = np.zeros((H, W), bool)
     for k, m in enumerate(masks[:4]):
         p = out_png.replace(".png", f"_{k}.png")
@@ -91,6 +108,8 @@ def sam_mask(case, path_png, prompt, out_png, raw):
 
 
 def prep(case, select=None, restyle=False, fov_deg=40.0):
+    # Validate the (possibly supplied by someone else) case file before any upload or spend.
+    case.validate()
     W, H = case.size
     front = case.p("ref", "front.png")
     raw = case.p("ref", "raw", mk=True)
@@ -204,9 +223,9 @@ def write_front(case, mask, depth, ncam, K, info=None):
     xc = ((xs.min() + xs.max()) / 2 + 0.5 - cx) / fx * (dnear + r_units)
     zc = -((ys.min() + ys.max()) / 2 + 0.5 - cy) / fy * (dnear + r_units)
     center = [float(xc), float(dnear + r_units), float(zc)]
-    np.savez_compressed(case.p("ref", "front.npz"), mask=mask, depth=depth.astype(np.float32),
-                        ncam=ncam.astype(np.float32), K=np.array([fx, fy, cx, cy]),
-                        has_depth=np.isfinite(depth).any(), has_normals=bool(np.abs(ncam).sum() > 0))
+    _savez_atomic(case.p("ref", "front.npz"), mask=mask, depth=depth.astype(np.float32),
+                  ncam=ncam.astype(np.float32), K=np.array([fx, fy, cx, cy]),
+                  has_depth=np.isfinite(depth).any(), has_normals=bool(np.abs(ncam).sum() > 0))
     Image.fromarray(mask.astype(np.uint8) * 255).save(case.p("ref", "front_mask.png"))
     case.cfg["front"] = {"K": [float(fx), float(fy), float(cx), float(cy)], "unit_scale": float(scale),
                          "center": center, **(info or {})}
@@ -303,6 +322,7 @@ def _gen_one(case, url, az, el, role):
 
 
 def generate(case, angle_set="standard", angles=None, holdout=True, workers=4):
+    case.validate()
     todo = [(az, el, "train") for az, el in (angles or ANGLE_SETS[angle_set])]
     if holdout and not any(v.get("role") == "holdout" for v in case.cfg.get("views", {}).values()):
         todo.append((*HOLDOUT, "holdout"))
@@ -336,17 +356,28 @@ def parse_angle(name):
 def import_views(case, folder, holdout=None):
     """bring your own views: other photos or renders of the same subject. Angles from the file names (az+090,
     az-045_el+30, _hi/_lo) or folder/views.json {file: {az, el}}; unknown angles are found by registration."""
+    case.validate()
     W, H = case.size
     meta = {}
-    if os.path.exists(os.path.join(folder, "views.json")):
-        meta = json.load(open(os.path.join(folder, "views.json")))
+    meta_path = os.path.join(folder, "views.json")
+    if os.path.exists(meta_path):
+        check_file_size(meta_path, 1024 * 1024, "views.json")
+        meta = json.load(open(meta_path))
+        if not isinstance(meta, dict):
+            raise ValueError("views.json must be an object mapping file names to angles")
     names = []
     for f in sorted(os.listdir(folder)):
         if not f.lower().endswith((".png", ".jpg", ".jpeg", ".webp")) or f.endswith(("_mask.png", "_normals.png")):
             continue
+        if os.path.islink(os.path.join(folder, f)):
+            raise ValueError(f"refusing to import a symlinked view file: {f!r}")
         stem = os.path.splitext(f)[0]
         az, el = (meta[f]["az"], meta[f].get("el", 0)) if f in meta else parse_angle(stem)
+        for v in (az, el):
+            if v is not None and (not isinstance(v, (int, float)) or not (-360 <= float(v) <= 360)):
+                raise ValueError(f"views.json angle for {f!r} must be a number in [-360, 360]")
         name = stem if stem.startswith("az") else f"imp_{stem}"
+        validate_name(name, "view name")
         img, alpha, _, _ = normalise_input(os.path.join(folder, f), max(W, H))
         img.resize((W, H), Image.LANCZOS).save(case.p("views", f"{name}.png"))
         mfile = os.path.join(folder, stem + "_mask.png")
@@ -400,13 +431,13 @@ def parts(case, prompts=(), boxes=()):
 
 
 def imagine(prompt, out_png, aspect="3:4"):
-    """an input image for an idea-only request: full subject, plain background, readable shading"""
-    import fal_client
-    full = (f"{prompt}. The whole subject in frame with margin, clear readable forms, soft even lighting, plain light "
-            "grey seamless background, no ground shadow, no text, no other objects.")
-    r = fal_client.subscribe("fal-ai/nano-banana-pro", arguments={"prompt": full, "aspect_ratio": aspect,
-                                                                  "num_images": 1, "output_format": "png"})
-    falio.download(r["images"][0]["url"], out_png)
-    json.dump({"endpoint": "fal-ai/nano-banana-pro", "prompt": full, "est_usd": falio.PRICE["fal-ai/nano-banana-pro"]},
-              open(os.path.splitext(out_png)[0] + ".json", "w"), indent=1)
-    return out_png
+    """Disabled: this path used to call fal_client.subscribe directly, bypassing the budget
+    guard and ledger in falio.call. There is no case (and therefore no budget or ledger)
+    at idea-only time, so the guarded call cannot be used here without inventing one.
+    The direct paid path is removed rather than left reachable: supply a real input
+    image and use `i2s.py new`, or generate the idea image locally / in a browser tool
+    and import it. No paid call is made by this function."""
+    raise SystemExit(
+        "imagine is disabled: it bypassed the fal budget guard and ledger, and no case "
+        "exists at this point to guard it against. Provide an input image file instead "
+        "(created locally or in a browser tool) and run: i2s.py new CASE --input IMAGE")

@@ -58,7 +58,8 @@ def job(case, width=640, turntable_frames=180, what=None):
          "turntable_frames": turntable_frames, "blend": case.p("blender", "sculpt.blend"),
          "out_dir": case.p("out", mk=True), "what": what or ["timelapse", "turntable", "views", "export"]}
     path = case.p("blender", "job.json")
-    json.dump(j, open(path, "w"), indent=1)
+    from .case import atomic_write_json
+    atomic_write_json(path, j)
     return path
 
 
@@ -74,7 +75,7 @@ def run_blender(case, width=640, turntable_frames=180, what=None, log=print):
     script = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "blender", "build.py")
     with open(case.p("blender", "blender.log"), "w") as lf:
         r = subprocess.run([exe, "-b", "--factory-startup", "--python", script, "--", jp], stdout=lf,
-                           stderr=subprocess.STDOUT)
+                           stderr=subprocess.STDOUT, timeout=3600)
     if r.returncode != 0:
         raise SystemExit(f"Blender failed (see {case.p('blender', 'blender.log')})")
     case.status("blender")
@@ -96,7 +97,7 @@ def _panel(ref, frame, head, title, sub):
 def _encode(frames_dir, out, fps=24):
     subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-framerate", str(fps), "-i",
                     os.path.join(frames_dir, "%05d.png"), "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-c:v", "libx264",
-                    "-pix_fmt", "yuv420p", "-crf", "18", out], check=True)
+                    "-pix_fmt", "yuv420p", "-crf", "18", out], check=True, timeout=1800)
 
 
 def timelapse(case, fps=24, build_seconds=12.0, log=print):
