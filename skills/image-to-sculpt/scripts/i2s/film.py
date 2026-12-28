@@ -16,6 +16,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from . import geom as G
+from .case import open_image_checked
 from .maps import font
 
 BG = (14, 14, 16)
@@ -109,8 +110,8 @@ def timelapse(case, fps=24, build_seconds=12.0, log=print):
     if not tl:
         raise SystemExit("no step frames: run i2s.py blender CASE first")
     labels = [step_label(p) for p in steps(case)]
-    W, H = Image.open(tl[0]).size
-    ref = Image.open(case.p("ref", "front.png")).convert("RGB")
+    W, H = open_image_checked(tl[0]).size
+    ref = open_image_checked(case.p("ref", "front.png")).convert("RGB")
     head = max(56, H // 9)
     tmp = case.p("blender", "film_tmp")
     shutil.rmtree(tmp, ignore_errors=True)
@@ -124,20 +125,20 @@ def timelapse(case, fps=24, build_seconds=12.0, log=print):
         for _ in range(k):
             img.save(os.path.join(tmp, f"{n:05d}.png"))
             n += 1
-    hero = Image.open(tt[0] if tt else tl[-1]).convert("RGB").resize((W, H), Image.LANCZOS)
+    hero = open_image_checked(tt[0] if tt else tl[-1]).convert("RGB").resize((W, H), Image.LANCZOS)
     put(_panel(ref, hero, head, f"image-to-sculpt · {subj}",
                f"one image -> {len(tl)} recorded steps, {nviews} views, fitted to every map"), int(fps * 0.75))
     hold = int(np.clip(round(build_seconds * fps / len(tl)), 1, 6))
     for k, p in enumerate(tl):
-        put(_panel(ref, Image.open(p).convert("RGB"), head, f"image-to-sculpt · step {k + 1}/{len(tl)}",
+        put(_panel(ref, open_image_checked(p).convert("RGB"), head, f"image-to-sculpt · step {k + 1}/{len(tl)}",
                    labels[k] if k < len(labels) else ""), hold)
-    last = Image.open(os.path.join(tmp, f"{n - 1:05d}.png"))
+    last = open_image_checked(os.path.join(tmp, f"{n - 1:05d}.png"))
     put(last, int(fps * 1.5))
     for p in tt:
-        put(_panel(ref, Image.open(p).convert("RGB").resize((W, H), Image.LANCZOS), head,
+        put(_panel(ref, open_image_checked(p).convert("RGB").resize((W, H), Image.LANCZOS), head,
                    "image-to-sculpt · final sculpt, 360°", f"{len(tl)} recorded steps · {nviews} views"))
     if tt:
-        put(Image.open(os.path.join(tmp, f"{n - 1:05d}.png")), fps)
+        put(open_image_checked(os.path.join(tmp, f"{n - 1:05d}.png")), fps)
     out = case.p("out", "timelapse.mp4", mk=True)
     _encode(tmp, out, fps)
     shutil.rmtree(tmp, ignore_errors=True)
@@ -165,8 +166,8 @@ def views_sheet(case, metrics=None, tile_h=300):
             sp = tl[-1] if tl else None
         if not sp or not os.path.exists(sp):
             continue
-        a = Image.open(rp).convert("RGB")
-        b = Image.open(sp).convert("RGB").resize(a.size, Image.LANCZOS)
+        a = open_image_checked(rp).convert("RGB")
+        b = open_image_checked(sp).convert("RGB").resize(a.size, Image.LANCZOS)
         w = int(a.width * tile_h / a.height)
         pair = Image.new("RGB", (2 * w + 6, tile_h + 30), BG)
         pair.paste(a.resize((w, tile_h)), (0, 30))
@@ -196,8 +197,8 @@ def hero(case, height=520):
         return None
     n = len(tt)
     picks = [tt[0], tt[n // 8], tt[n // 4], tt[n // 2]]
-    ref = Image.open(case.p("ref", "front.png")).convert("RGB")
-    ims = [ref] + [Image.open(p).convert("RGB") for p in picks]
+    ref = open_image_checked(case.p("ref", "front.png")).convert("RGB")
+    ims = [ref] + [open_image_checked(p).convert("RGB") for p in picks]
     ims = [i.resize((int(i.width * height / i.height), height), Image.LANCZOS) for i in ims]
     S = Image.new("RGB", (sum(i.width for i in ims) + 8 * (len(ims) + 1), height + 16), BG)
     x = 8

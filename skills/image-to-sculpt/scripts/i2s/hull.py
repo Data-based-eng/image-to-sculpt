@@ -59,13 +59,11 @@ def front_bounds(case, near_pad=0.1, depth_span=2.5):
 
 
 def check_grid_total(n, what="voxel grid"):
-    """Pre-allocation voxel-total check, shared by every grid path (carve, inflate)."""
-    from .case import MAX_VOXELS
-    total = int(np.prod(n, dtype=np.int64))
-    if total > MAX_VOXELS:
-        raise ValueError(f"{what} would be {total} voxels (limit {MAX_VOXELS}); "
-                         "lower settings.hull_res / res")
-    return total
+    """Pre-allocation voxel-total check, shared by every grid path (carve, inflate).
+    Delegates to case.check_voxel_total, which multiplies with unbounded Python
+    integers so extreme dimensions refuse cleanly instead of overflowing."""
+    from .case import check_voxel_total
+    return check_voxel_total(n, what)
 
 
 def inflate(case, vox=1 / 64):

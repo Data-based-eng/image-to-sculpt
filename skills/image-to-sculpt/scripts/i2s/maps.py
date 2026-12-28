@@ -17,6 +17,7 @@ from PIL import Image, ImageDraw, ImageFont
 from scipy import ndimage as ndi
 
 from . import geom as G
+from .case import open_image_checked
 
 ROUGH_SIGMA = 3.0
 
@@ -52,19 +53,19 @@ class View:
         self.role = "front" if name == "front" else info.get("role", "train")
         if name == "front":
             T = case.front()
-            img = Image.open(case.p("ref", "front.png")).convert("RGB")
+            img = open_image_checked(case.p("ref", "front.png")).convert("RGB")
             mask = T["mask"].astype(bool)
             ncam = T["ncam"] if bool(T.get("has_normals", True)) else None
             depth = T["depth"].astype(float)
             self.metric = bool(np.isfinite(depth).any())
             default_trust = 1.0
         else:
-            img = Image.open(case.p("views", f"{name}.png")).convert("RGB")
-            mask = np.asarray(Image.open(case.p("views", f"{name}_mask.png")).convert("L")) > 127
+            img = open_image_checked(case.p("views", f"{name}.png")).convert("RGB")
+            mask = np.asarray(open_image_checked(case.p("views", f"{name}_mask.png")).convert("L")) > 127
             npath = case.p("views", f"{name}_normals.png")
             ncam = None
             if os.path.exists(npath):
-                a = np.asarray(Image.open(npath).convert("RGB")).astype(np.float32)
+                a = np.asarray(open_image_checked(npath).convert("RGB")).astype(np.float32)
                 ncam = G.unit(a / 127.5 - 1.0)
             depth = np.full(mask.shape, np.nan)
             self.metric = False

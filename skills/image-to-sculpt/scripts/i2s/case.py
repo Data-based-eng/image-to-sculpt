@@ -38,6 +38,39 @@ _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_+\-.]*$")
 Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
 
 
+def open_image_checked(path, what="image"):
+    """The one format-checked image opener for case-internal files.
+
+    Every image a case opens (front, views, masks, normals, downloaded results,
+    rendered frames) goes through here, so the PNG / JPEG / WEBP allowlist and the
+    pixel cap apply on every path, not only at input time. The format comparison
+    is case-insensitive.
+    """
+    im = Image.open(path)
+    if (im.format or "").upper() not in ALLOWED_IMAGE_FORMATS:
+        raise ValueError(f"{what} format {im.format!r} is not allowed; use one of {ALLOWED_IMAGE_FORMATS}")
+    if im.size[0] * im.size[1] > MAX_IMAGE_PIXELS:
+        raise ValueError(f"{what} has too many pixels: {im.size[0]}x{im.size[1]} (limit {MAX_IMAGE_PIXELS})")
+    return im
+
+
+def check_voxel_total(shape, what="voxel grid"):
+    """Voxel-total cap computed with unbounded Python integer arithmetic.
+
+    numpy's fixed-width product can overflow on extreme dimensions and wrap to a
+    small or negative number, slipping past the cap and failing later as an
+    unclean memory error. Python integers cannot overflow, and the running total
+    is checked after every dimension, so the refusal is clean and early.
+    """
+    total = 1
+    for d in shape:
+        total *= int(d)
+        if total > MAX_VOXELS:
+            raise ValueError(f"{what} would be more than {MAX_VOXELS} voxels "
+                             f"(dimensions {[int(x) for x in shape]}); lower settings.hull_res / res")
+    return total
+
+
 def check_npz_uncompressed(path, cap=MAX_NPZ_UNCOMPRESSED_BYTES):
     """Cap the UNCOMPRESSED size of an .npz before np.load decompresses it.
 
@@ -406,11 +439,7 @@ def normalise_input(src, long_side=1024):
     if not (1 <= int(long_side) <= MAX_LONG_SIDE):
         raise ValueError(f"long_side must be in [1, {MAX_LONG_SIDE}]")
     check_file_size(src, MAX_IMAGE_BYTES, "input image")
-    im = Image.open(src)
-    if (im.format or "").upper() not in ALLOWED_IMAGE_FORMATS:
-        raise ValueError(f"input image format {im.format!r} is not allowed; use one of {ALLOWED_IMAGE_FORMATS}")
-    if im.size[0] * im.size[1] > MAX_IMAGE_PIXELS:
-        raise ValueError(f"input image has too many pixels: {im.size[0]}x{im.size[1]} (limit {MAX_IMAGE_PIXELS})")
+    im = open_image_checked(src, "input image")
     im.load()
     alpha = None
     if im.mode in ("RGBA", "LA", "P"):
@@ -476,7 +505,7 @@ def new_case(path, image, subject=None, kind="auto", long_side=1024, budget=4.0)
         Image.fromarray(alpha.astype(np.uint8) * 255).save(
             inside(os.path.join(root, "ref", "alpha_mask.png"), "alpha mask"))
     W, H = img.size
-    src = Image.open(dst)
+    src = open_image_checked(dst, "input image")
     cfg = {
         "version": 1,
         "created": now(),

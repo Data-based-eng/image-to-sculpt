@@ -363,8 +363,11 @@ def test_blender_npz_cap_and_format_case():
     assert 'z = np.load(path)' not in src and 'np.load(JOB' not in src
     from i2s import case as casemod
     from i2s import inputs as inputsmod
-    assert '.upper() not in ALLOWED_IMAGE_FORMATS' in inspect.getsource(casemod.normalise_input)
-    assert '.upper() not in ALLOWED_IMAGE_FORMATS' in inspect.getsource(inputsmod._open_image_capped)
+    # since round 4 both paths delegate to the one checked opener; the
+    # case-insensitive comparison lives there
+    assert '.upper() not in ALLOWED_IMAGE_FORMATS' in inspect.getsource(casemod.open_image_checked)
+    assert 'open_image_checked' in inspect.getsource(casemod.normalise_input)
+    assert 'open_image_checked' in inspect.getsource(inputsmod._open_image_capped)
     # the Blender cap logic itself, exercised without bpy by extracting the helper
     import zipfile  # noqa: F401
     ns = {"np": np, "os": os}
@@ -385,6 +388,60 @@ def test_blender_npz_cap_and_format_case():
         return "Blender npz loads capped; format checks case-insensitive"
     finally:
         shutil.rmtree(d, ignore_errors=True)
+
+
+def test_case_internal_open_refuses_disallowed_format():
+    """Round 4 LOW 1: a previously bare case-internal open path (maps.View loading a
+    view image) must refuse a disallowed format through the checked opener."""
+    d = tempfile.mkdtemp(prefix="i2s_sec_")
+    try:
+        case = _make_case(d)
+        # a BMP wearing a .png name, where a generated/imported view would sit
+        bmp = os.path.join(d, "evil.bmp")
+        Image.new("RGB", (64, 48), (10, 20, 30)).save(bmp)
+        shutil.copy2(bmp, case.p("views", "evil.png"))
+        Image.new("L", (64, 48), 255).save(case.p("views", "evil_mask.png"))
+        cfg = json.load(open(case.cfg_path))
+        cfg["views"]["evil"] = {"role": "train", "requested": {"az": 90, "el": 0}}
+        json.dump(cfg, open(case.cfg_path, "w"))
+        case = Case(case.root)
+        from i2s.maps import View
+        try:
+            View(case, "evil")
+        except ValueError as e:
+            assert "not allowed" in str(e), str(e)
+        else:
+            raise AssertionError("disallowed format reached the decoder through maps.View")
+        # and no bare Image.open remains outside the checked opener itself
+        import glob
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        for f in glob.glob(os.path.join(root, "skills", "image-to-sculpt", "scripts", "i2s", "*.py")):
+            src = open(f).read()
+            if os.path.basename(f) == "case.py":
+                assert src.count("Image.open(") == 1, "case.py may open images only inside open_image_checked"
+            else:
+                assert "Image.open(" not in src, f"bare Image.open left in {f}"
+        return "case-internal image opens all route through the format-checked opener"
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_voxel_total_overflow_refuses_cleanly():
+    """Round 4 LOW 2: extreme dimensions must refuse with a clean ValueError from
+    unbounded integer arithmetic, not overflow into an unclean memory error."""
+    from i2s.case import check_voxel_total
+    from i2s.hull import check_grid_total
+    for fn in (check_voxel_total, check_grid_total):
+        try:
+            fn((10**9, 10**9, 10**9), "probe grid")
+        except ValueError:
+            pass
+        except (OverflowError, MemoryError) as e:
+            raise AssertionError(f"unclean error instead of refusal: {type(e).__name__}: {e}")
+        else:
+            raise AssertionError("extreme dimensions were not refused")
+    assert check_voxel_total((10, 10, 10)) == 1000
+    return "voxel-total product uses unbounded integers and refuses cleanly"
 
 
 def test_atomic_save_leaves_no_tmp_and_valid_json():

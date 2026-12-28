@@ -28,7 +28,7 @@ from scipy.spatial import cKDTree
 from . import geom as G
 from . import maps as MP
 from . import sdf as S
-from .case import safe_label
+from .case import open_image_checked, safe_label
 
 BASE = dict(alpha=7e4, wsil=2.0, fpow=2)
 STAGES = {
@@ -246,7 +246,7 @@ def load_region(case, spec):
             p = case.p("parts", f"{s}.png")
             if not os.path.exists(p):
                 raise SystemExit(f"no region '{s}': make it with i2s.py parts CASE --prompt '{s}' (or use box:...)")
-            acc |= np.asarray(Image.open(p).convert("L").resize((W, H))) > 127
+            acc |= np.asarray(open_image_checked(p).convert("L").resize((W, H))) > 127
     return acc
 
 
