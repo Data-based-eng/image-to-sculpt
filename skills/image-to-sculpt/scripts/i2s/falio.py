@@ -35,6 +35,14 @@ MAX_DOWNLOAD_BYTES = 64 * 1024 * 1024
 # fal's Google Cloud Storage bucket host. Broad suffixes such as googleapis.com and
 # googleusercontent.com (which cover arbitrary user content) are NOT allowed.
 ALLOWED_DOWNLOAD_HOST_SUFFIXES = ("fal.ai", "fal.media", "fal.run", "fal.cloud")
+# storage.googleapis.com is kept as a whole host, deliberately: fal serves some
+# result files (for example MoGe point clouds) from its own buckets on this shared
+# Google Cloud Storage host, and the bucket names are fal-controlled and not
+# documented, so narrowing by bucket or path prefix would be a guess that can break
+# real result downloads. The exposure is bounded by everything around it: a URL is
+# only ever downloaded when it arrives in the response to a request this process
+# submitted, it must be https, every redirect target is re-checked before it is
+# followed, and the download is size-capped at 64 MB.
 ALLOWED_DOWNLOAD_HOSTS_EXACT = ("storage.googleapis.com",)
 
 

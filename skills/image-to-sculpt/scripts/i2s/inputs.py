@@ -27,7 +27,7 @@ def _open_image_capped(path):
     check_file_size(path, MAX_IMAGE_BYTES, "image")
     im = Image.open(path)
     from .case import ALLOWED_IMAGE_FORMATS
-    if im.format not in ALLOWED_IMAGE_FORMATS:
+    if (im.format or "").upper() not in ALLOWED_IMAGE_FORMATS:
         raise ValueError(f"image format {im.format!r} is not allowed; use one of {ALLOWED_IMAGE_FORMATS}")
     if im.size[0] * im.size[1] > MAX_IMAGE_PIXELS:
         raise ValueError(f"image has too many pixels: {im.size[0]}x{im.size[1]} (limit {MAX_IMAGE_PIXELS})")
@@ -134,6 +134,10 @@ def prep(case, select=None, restyle=False, fov_deg=40.0):
     # A key alone is not enough: without this invocation's --allow-spend opt-in,
     # prep runs fully offline (alpha mask / local maps) and spends nothing.
     online = falio.online()
+    if select and not online:
+        raise SystemExit("prep --select picks the subject with a SAM-3 call, which is not available "
+                         "offline: re-run with --allow-spend (and FAL_KEY set) to opt in to that call, "
+                         "or drop --select and supply an image with a transparent background instead")
     out = {}
     jobs = {}
     if online:
@@ -385,7 +389,7 @@ def import_views(case, folder, holdout=None):
             raise ValueError("views.json must be an object mapping file names to angles")
     names = []
     for f in sorted(os.listdir(folder)):
-        if not f.lower().endswith((".png", ".jpg", ".jpeg", ".webp")) or f.endswith(("_mask.png", "_normals.png")):
+        if not f.lower().endswith((".png", ".jpg", ".jpeg", ".webp")) or f.lower().endswith(("_mask.png", "_normals.png")):
             continue
         if os.path.islink(os.path.join(folder, f)):
             raise ValueError(f"refusing to import a symlinked view file: {f!r}")

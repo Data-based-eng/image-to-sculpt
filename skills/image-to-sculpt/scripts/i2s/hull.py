@@ -58,6 +58,16 @@ def front_bounds(case, near_pad=0.1, depth_span=2.5):
     return np.array([min(X), near, min(Z)]), np.array([max(X), far, max(Z)])
 
 
+def check_grid_total(n, what="voxel grid"):
+    """Pre-allocation voxel-total check, shared by every grid path (carve, inflate)."""
+    from .case import MAX_VOXELS
+    total = int(np.prod(n, dtype=np.int64))
+    if total > MAX_VOXELS:
+        raise ValueError(f"{what} would be {total} voxels (limit {MAX_VOXELS}); "
+                         "lower settings.hull_res / res")
+    return total
+
+
 def inflate(case, vox=1 / 64):
     """front-only proxy: inflated silhouette between the photo's depth and an estimated back"""
     T = case.front()
@@ -77,6 +87,7 @@ def inflate(case, vox=1 / 64):
         back = yc + hpx * yc / fx
     lo, hi = front_bounds(case, depth_span=1.6)
     n = _grid(lo, hi, vox)
+    check_grid_total(n, "inflate voxel grid")
     occ = np.zeros(n, bool)
     cam = case.cam("front")
     for i0 in range(0, n[0], 16):
@@ -95,10 +106,7 @@ def carve(case, names, vox, lo=None, hi=None, tol_front=1.0, tol_frac=0.008, dep
     if lo is None:
         lo, hi = front_bounds(case)
     n = _grid(lo, hi, vox)
-    from .case import MAX_VOXELS
-    if int(np.prod(n, dtype=np.int64)) > MAX_VOXELS:
-        raise ValueError(f"carve voxel grid would be {int(np.prod(n, dtype=np.int64))} voxels "
-                         f"(limit {MAX_VOXELS}); lower settings.hull_res / res")
+    check_grid_total(n, "carve voxel grid")
     T = case.front()
     W, H = case.size
     tests = [("front silhouette", case.cam("front"), mask_sdf(T["mask"]), tol_front)]

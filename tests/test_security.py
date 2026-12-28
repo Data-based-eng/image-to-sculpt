@@ -1,5 +1,6 @@
 """Audit-fix regressions: case path containment, name/tag validation, atomic saves,
 case-file validation before spend, download allowlist/caps, and the disabled imagine path."""
+import inspect
 import json
 import os
 import shutil
@@ -306,6 +307,82 @@ def test_image_format_allowlist():
         else:
             raise AssertionError("BMP input was accepted")
         return "non-allowlisted image format refused"
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_prep_select_offline_refuses_cleanly():
+    """Round 3 LOW 1: prep --select in offline mode must refuse with a clear
+    SystemExit, not crash with KeyError on the missing online result."""
+    d = tempfile.mkdtemp(prefix="i2s_sec_")
+    try:
+        case = _make_case(d)
+        from i2s.inputs import prep
+        try:
+            prep(case, select="the subject")
+        except SystemExit as e:
+            assert "offline" in str(e) and "--allow-spend" in str(e), str(e)
+        except KeyError as e:
+            raise AssertionError(f"prep --select offline raised KeyError instead of a clean refusal: {e}")
+        else:
+            raise AssertionError("prep --select offline did not refuse")
+        return "prep --select offline refuses cleanly (SystemExit, no KeyError)"
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_inflate_voxel_total_precheck():
+    """Round 3 LOW 2: the inflate path must run the same pre-allocation voxel-total
+    check as carve, before allocating its grid."""
+    from i2s.hull import check_grid_total
+    try:
+        check_grid_total((500, 500, 500), "probe grid")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("oversized grid passed the total check")
+    assert check_grid_total((10, 10, 10), "probe grid") == 1000
+    # and the check is wired into inflate itself, before np.zeros
+    import inspect
+
+    from i2s import hull
+    src = inspect.getsource(hull.inflate)
+    assert src.index("check_grid_total") < src.index("np.zeros"), "inflate allocates before checking"
+    src = inspect.getsource(hull.carve)
+    assert src.index("check_grid_total") < src.index("np.ones"), "carve allocates before checking"
+    return "inflate and carve both pre-check the voxel total before allocating"
+
+
+def test_blender_npz_cap_and_format_case():
+    """Round 3 LOW 4: the Blender-side loader carries the uncompressed npz cap, and
+    the image format checks compare case-insensitively."""
+    build = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                         "skills", "image-to-sculpt", "scripts", "blender", "build.py")
+    src = open(build).read()
+    assert "MAX_NPZ_UNCOMPRESSED_BYTES" in src and "load_npz_capped" in src
+    assert 'z = np.load(path)' not in src and 'np.load(JOB' not in src
+    from i2s import case as casemod
+    from i2s import inputs as inputsmod
+    assert '.upper() not in ALLOWED_IMAGE_FORMATS' in inspect.getsource(casemod.normalise_input)
+    assert '.upper() not in ALLOWED_IMAGE_FORMATS' in inspect.getsource(inputsmod._open_image_capped)
+    # the Blender cap logic itself, exercised without bpy by extracting the helper
+    import zipfile  # noqa: F401
+    ns = {"np": np, "os": os}
+    start = src.index("MAX_NPZ_UNCOMPRESSED_BYTES")
+    end = src.index("return np.load(path)", start) + len("return np.load(path)")
+    exec(src[start:end], ns)
+    ns["MAX_NPZ_UNCOMPRESSED_BYTES"] = 64 * 1024 * 1024  # shrink the cap for the test file
+    d = tempfile.mkdtemp(prefix="i2s_sec_")
+    try:
+        path = os.path.join(d, "big.npz")
+        np.savez_compressed(path, a=np.zeros(200_000_000, np.uint8))
+        try:
+            ns["load_npz_capped"](path)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Blender-side npz cap did not refuse the oversized file")
+        return "Blender npz loads capped; format checks case-insensitive"
     finally:
         shutil.rmtree(d, ignore_errors=True)
 

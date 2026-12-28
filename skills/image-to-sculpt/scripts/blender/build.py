@@ -22,6 +22,24 @@ JOB = json.load(open(sys.argv[sys.argv.index("--") + 1]))
 FR = JOB["frames_dir"]
 os.makedirs(FR, exist_ok=True)
 
+MAX_NPZ_UNCOMPRESSED_BYTES = 512 * 1024 * 1024
+
+
+def load_npz_capped(path):
+    """The same uncompressed-size cap the library npz loads use (case.check_npz_uncompressed),
+    duplicated here because this script runs standalone inside Blender: read the zip
+    directory's recorded member sizes and refuse before np.load decompresses anything."""
+    import zipfile
+    try:
+        with zipfile.ZipFile(path) as z:
+            total = sum(info.file_size for info in z.infolist())
+    except (zipfile.BadZipFile, OSError):
+        total = None  # not a zip npz: np.load will report the problem itself
+    if total is not None and total > MAX_NPZ_UNCOMPRESSED_BYTES:
+        raise ValueError(f"npz {path} expands to {total} bytes uncompressed "
+                         f"(limit {MAX_NPZ_UNCOMPRESSED_BYTES})")
+    return np.load(path)
+
 
 def clear():
     for ob in list(bpy.data.objects):
@@ -70,7 +88,7 @@ def set_cam(cam, c, scale=1.0):
 
 
 def mesh_from(path, name="Sculpt"):
-    z = np.load(path)
+    z = load_npz_capped(path)
     V, F = z["verts"].astype(np.float64), z["faces"].astype(np.int64)
     me = bpy.data.meshes.new(name)
     me.vertices.add(len(V))
@@ -140,7 +158,7 @@ def main():
     set_cam(cam, JOB["cameras"]["front"], 1.0)
     bpy.ops.wm.save_as_mainfile(filepath=JOB["blend"])
     if "export" in what:
-        z = np.load(JOB["final"])
+        z = load_npz_capped(JOB["final"])
         V = z["verts"].astype(np.float64)
         o = np.array([JOB["center"][0], JOB["center"][1], V[:, 2].min()])
         me = mesh_from(JOB["final"], "SculptExport")
