@@ -144,8 +144,9 @@ def make_case(path, subject="figure", size=(384, 512), yaw=20.0, n_views="standa
         case.cfg["views"][name] = {"requested": {"az": -30, "el": 0}, "role": "train", "source": "synthetic bad pose"}
         truth["views"][name] = p
     case.save()
-    np.savez_compressed(case.p("synthetic_truth.npz"), verts=(V * scale).astype(np.float32), faces=Fc.astype(np.int32))
-    json.dump(truth, open(case.p("synthetic_truth.json"), "w"), indent=1)
+    from .case import _savez_atomic, atomic_write_json
+    _savez_atomic(case.p("synthetic_truth.npz"), verts=(V * scale).astype(np.float32), faces=Fc.astype(np.int32))
+    atomic_write_json(case.p("synthetic_truth.json"), truth)
     return case, truth
 
 

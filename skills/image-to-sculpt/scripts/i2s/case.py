@@ -15,14 +15,23 @@
 import datetime as dt
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
+import tempfile
 
 import numpy as np
 from PIL import Image
 
 from . import geom as G
+
+MAX_IMAGE_PIXELS = 40_000_000
+MAX_IMAGE_BYTES = 50 * 1024 * 1024
+MAX_NPZ_BYTES = 256 * 1024 * 1024
+MAX_LONG_SIDE = 4096
+_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_+\-.]*$")
+Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
 
 ASPECTS = {"21:9": 21 / 9, "16:9": 16 / 9, "3:2": 1.5, "4:3": 4 / 3, "5:4": 1.25, "1:1": 1.0, "4:5": 0.8,
            "3:4": 0.75, "2:3": 2 / 3, "9:16": 9 / 16}
@@ -46,30 +55,208 @@ def safe_label(s):
     return out
 
 
+def validate_name(name, what="name"):
+    """A single path component used inside a case: no separators, no parent references, no absolute form."""
+    s = str(name)
+    if (not s or s in (".", "..") or ".." in s or "/" in s or "\\" in s or "\x00" in s
+            or os.path.isabs(s) or not _NAME_RE.match(s) or s.endswith(".")):
+        raise ValueError(f"invalid {what} {name!r}: use letters, digits, '_', '+', '-' and single dots only")
+    return s
+
+
+def validate_tag(tag):
+    return validate_name(tag, "tag")
+
+
+def atomic_write_json(path, obj):
+    """Write JSON atomically: temporary file in the same folder (mkstemp), flush, then replace."""
+    d = os.path.dirname(os.path.abspath(path))
+    os.makedirs(d, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".tmp-", suffix=".json")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(obj, f, indent=1)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def atomic_write_text(path, text):
+    d = os.path.dirname(os.path.abspath(path))
+    os.makedirs(d, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".tmp-", suffix=".txt")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def check_file_size(path, cap, what="file"):
+    try:
+        n = os.path.getsize(path)
+    except OSError:
+        return
+    if n > cap:
+        raise ValueError(f"{what} {path} is too large: {n} bytes (limit {cap})")
+
+
+def _is_number(x):
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(float(x))
+
+
+def _savez_atomic(path, **arrays):
+    """Save an .npz atomically: mkstemp file in the same folder, then replace."""
+    d = os.path.dirname(os.path.abspath(path))
+    os.makedirs(d, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".tmp-", suffix=".npz")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            np.savez_compressed(f, **arrays)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def now():
     return dt.datetime.now().isoformat(timespec="seconds")
 
 
 class Case:
     def __init__(self, path):
-        self.root = os.path.abspath(path)
+        self.root = os.path.realpath(os.path.abspath(path))
         self.cfg_path = os.path.join(self.root, "case.json")
-        if not os.path.exists(self.cfg_path):
+        if not os.path.isfile(self.cfg_path):
             raise SystemExit(f"no case at {self.root} (run: i2s.py new {path} --input IMAGE)")
-        self.cfg = json.load(open(self.cfg_path))
+        check_file_size(self.cfg_path, 16 * 1024 * 1024, "case.json")
+        with open(self.cfg_path) as f:
+            self.cfg = json.load(f)
+        self.validate()
         self._front = None
+
+    def validate(self):
+        """Validate case.json before any upload, spend, or file access derived from it.
+
+        A case folder can be supplied by someone else; its JSON must not be able to steer
+        paths outside the case, inflate the budget, or declare absurd sizes.
+        """
+        cfg = self.cfg
+        if not isinstance(cfg, dict):
+            raise ValueError("case.json: top level must be an object")
+        work = cfg.get("work")
+        if not isinstance(work, dict) or not isinstance(work.get("size"), (list, tuple)) or len(work["size"]) != 2:
+            raise ValueError("case.json: work.size must be [width, height]")
+        for v in work["size"]:
+            if not isinstance(v, int) or isinstance(v, bool) or not (8 <= v <= MAX_LONG_SIDE):
+                raise ValueError(f"case.json: work.size values must be integers in [8, {MAX_LONG_SIDE}]")
+        if work.get("aspect") is not None and work["aspect"] not in ASPECTS:
+            raise ValueError("case.json: work.aspect is not a known aspect ratio")
+        settings = cfg.get("settings") or {}
+        if not isinstance(settings, dict):
+            raise ValueError("case.json: settings must be an object")
+        budget = settings.get("budget_usd", 4.0)
+        if not _is_number(budget) or not (0 <= float(budget) <= 1000):
+            raise ValueError("case.json: settings.budget_usd must be a finite number in [0, 1000]")
+        for key in ("res", "hull_res"):
+            if key in settings and (not isinstance(settings[key], int) or not (1 <= settings[key] <= 8192)):
+                raise ValueError(f"case.json: settings.{key} must be an integer in [1, 8192]")
+        views = cfg.get("views") or {}
+        if not isinstance(views, dict):
+            raise ValueError("case.json: views must be an object")
+        for name, v in views.items():
+            validate_name(name, "view name")
+            if not isinstance(v, dict):
+                raise ValueError(f"case.json: view {name!r} must be an object")
+            if v.get("role") is not None and v["role"] not in ("train", "holdout", "rejected"):
+                raise ValueError(f"case.json: view {name!r} has an unknown role")
+            for src in ("requested", "params"):
+                d = v.get(src)
+                if d is not None:
+                    if not isinstance(d, dict):
+                        raise ValueError(f"case.json: view {name!r}.{src} must be an object")
+                    for kk, vv in d.items():
+                        if vv is not None and not _is_number(vv):
+                            raise ValueError(f"case.json: view {name!r}.{src}.{kk} must be a finite number")
+        fal = cfg.get("fal") or []
+        if not isinstance(fal, list):
+            raise ValueError("case.json: fal must be a list")
+        for e in fal:
+            if not isinstance(e, dict) or not _is_number(e.get("est_usd", 0.0)) or float(e.get("est_usd", 0.0)) < 0:
+                raise ValueError("case.json: fal ledger entries must have a finite non-negative est_usd")
+        front = cfg.get("front")
+        if front is not None:
+            if not isinstance(front, dict):
+                raise ValueError("case.json: front must be an object")
+            for key in ("K", "center"):
+                if key in front:
+                    vals = front[key]
+                    if (not isinstance(vals, (list, tuple)) or len(vals) not in (3, 4)
+                            or not all(_is_number(x) for x in vals)):
+                        raise ValueError(f"case.json: front.{key} must be 3 or 4 finite numbers")
+        inp = cfg.get("input")
+        if isinstance(inp, dict) and inp.get("file"):
+            # the recorded input file must stay inside the case
+            self.p(*str(inp["file"]).replace("\\", "/").split("/"))
+        return cfg
 
     # -------------------------------------------------------------- paths / persistence
     def p(self, *parts, mk=False):
+        """Join parts onto the case root, refusing anything that escapes it.
+
+        Every component is validated, and the resolved (real) path must stay inside the
+        resolved root, so a symlinked subdirectory cannot redirect a write or delete
+        outside the case.
+        """
+        for part in parts:
+            s = str(part)
+            if s in ("", "."):
+                continue
+            if os.path.isabs(s) or "\x00" in s:
+                raise ValueError(f"invalid case path component {part!r}")
+            for comp in s.replace("\\", "/").split("/"):
+                if comp in ("", "."):
+                    continue
+                if comp == "..":
+                    raise ValueError(f"invalid case path component {part!r}")
+                # '*' is allowed only as a glob pattern component for reads;
+                # spaces are allowed in ordinary file names, separators and '..' are not
+                cleaned = comp.replace("*", "x")
+                if not re.match(r"^[A-Za-z0-9][A-Za-z0-9_+\-. ]*$", cleaned) or cleaned.endswith("."):
+                    raise ValueError(f"invalid case path component {part!r}")
         path = os.path.join(self.root, *parts)
+        real = os.path.realpath(path)
+        if os.path.commonpath([real, self.root]) != self.root:
+            raise ValueError(f"case path escapes its root: {path!r}")
         if mk:
-            os.makedirs(os.path.dirname(path) if os.path.splitext(path)[1] else path, exist_ok=True)
+            target = os.path.dirname(path) if os.path.splitext(path)[1] else path
+            os.makedirs(target, exist_ok=True)
+            real_target = os.path.realpath(target)
+            if os.path.commonpath([real_target, self.root]) != self.root:
+                raise ValueError(f"case path escapes its root: {path!r}")
         return path
 
     def save(self):
-        tmp = self.cfg_path + ".tmp"
-        json.dump(self.cfg, open(tmp, "w"), indent=1)
-        os.replace(tmp, self.cfg_path)
+        self.validate()
+        atomic_write_json(self.cfg_path, self.cfg)
 
     def status(self, key, value=True):
         self.cfg.setdefault("status", {})[key] = value if value is not True else now()
@@ -86,7 +273,9 @@ class Case:
     # -------------------------------------------------------------- front + cameras
     def front(self):
         if self._front is None:
-            self._front = dict(np.load(self.p("ref", "front.npz")))
+            path = self.p("ref", "front.npz")
+            check_file_size(path, MAX_NPZ_BYTES, "front.npz")
+            self._front = dict(np.load(path))
         return self._front
 
     @property
@@ -119,10 +308,10 @@ class Case:
     def write_step(self, V, Fc, label, op, info=None):
         """record one state of the sculpt (every op the timelapse and the Blender replay show)"""
         k = self.n_steps()
-        slug = "".join(c if c.isalnum() or c in "-+" else "_" for c in label)[:48]
-        path = os.path.join(self.steps_dir(), f"{k:04d}_{slug}.npz")
-        np.savez_compressed(path, verts=V.astype(np.float32), faces=Fc.astype(np.int32), label=label, op=op,
-                            info=json.dumps(info or {}))
+        slug = "".join(c if c.isalnum() or c in "-+" else "_" for c in label)[:48] or "step"
+        path = self.p("build", "steps", f"{k:04d}_{slug}.npz")
+        _savez_atomic(path, verts=V.astype(np.float32), faces=Fc.astype(np.int32), label=label, op=op,
+                        info=json.dumps(info or {}))
         self.log({"step": k, "op": op, "label": label, "verts": int(len(V)), **(info or {})})
         return path
 
@@ -136,11 +325,14 @@ class Case:
         return [json.loads(x) for x in open(p)] if os.path.exists(p) else []
 
     def mesh(self):
-        z = np.load(self.p("build", "mesh.npz"))
+        path = self.p("build", "mesh.npz")
+        check_file_size(path, MAX_NPZ_BYTES, "mesh.npz")
+        z = np.load(path)
         return z["verts"].astype(float), z["faces"].astype(np.int64)
 
     def save_mesh(self, V, Fc):
-        np.savez_compressed(self.p("build", "mesh.npz", mk=True), verts=V.astype(np.float32), faces=Fc.astype(np.int32))
+        _savez_atomic(self.p("build", "mesh.npz", mk=True), verts=V.astype(np.float32),
+                      faces=Fc.astype(np.int32))
 
     # -------------------------------------------------------------- fal ledger
     def fal_spent(self):
@@ -161,7 +353,13 @@ def normalise_input(src, long_side=1024):
     """-> (RGB image padded to the nearest generator aspect ratio and resized to the working size, alpha mask or
     None, aspect name, pad box). Padding keeps the subject's pixels unscaled relative to each other, so every
     generated view can share the front camera's intrinsics."""
+    if not (1 <= int(long_side) <= MAX_LONG_SIDE):
+        raise ValueError(f"long_side must be in [1, {MAX_LONG_SIDE}]")
+    check_file_size(src, MAX_IMAGE_BYTES, "input image")
     im = Image.open(src)
+    if im.size[0] * im.size[1] > MAX_IMAGE_PIXELS:
+        raise ValueError(f"input image has too many pixels: {im.size[0]}x{im.size[1]} (limit {MAX_IMAGE_PIXELS})")
+    im.load()
     alpha = None
     if im.mode in ("RGBA", "LA", "P"):
         im = im.convert("RGBA")
@@ -194,12 +392,19 @@ def normalise_input(src, long_side=1024):
 
 
 def new_case(path, image, subject=None, kind="auto", long_side=1024, budget=4.0):
-    root = os.path.abspath(path)
+    root = os.path.realpath(os.path.abspath(path))
+    if not _is_number(budget) or not (0 <= float(budget) <= 1000):
+        raise ValueError("budget must be a finite number in [0, 1000]")
+    base = os.path.basename(str(image))
+    if not base or base in (".", ".."):
+        raise ValueError(f"invalid input image name {image!r}")
     if os.path.exists(os.path.join(root, "case.json")):
         raise SystemExit(f"{root} already has a case.json; pick a new folder")
     for d in ("input", "ref/raw", "views/raw", "parts", "build/steps", "checks", "blender/frames", "out"):
         os.makedirs(os.path.join(root, d), exist_ok=True)
-    dst = os.path.join(root, "input", os.path.basename(image))
+    dst = os.path.join(root, "input", base)
+    if os.path.commonpath([os.path.realpath(dst), root]) != root:
+        raise ValueError("input destination escapes the case root")
     shutil.copy2(image, dst)
     img, alpha, aspect, pad = normalise_input(dst, long_side)
     img.save(os.path.join(root, "ref", "front.png"))
@@ -219,11 +424,11 @@ def new_case(path, image, subject=None, kind="auto", long_side=1024, budget=4.0)
         "fal": [],
         "status": {"new": now()},
     }
-    json.dump(cfg, open(os.path.join(root, "case.json"), "w"), indent=1)
+    atomic_write_json(os.path.join(root, "case.json"), cfg)
     for t in ("CONTRACT.md", "acceptance.json"):
         s = os.path.join(TEMPLATES, t)
         if os.path.exists(s):
             txt = open(s).read().replace("{{SUBJECT}}", subject or "the subject").replace(
                 "{{INPUT}}", os.path.basename(image)).replace("{{SHA256}}", cfg["input"]["sha256"])
-            open(os.path.join(root, t), "w").write(txt)
+            atomic_write_text(os.path.join(root, t), txt)
     return Case(root)

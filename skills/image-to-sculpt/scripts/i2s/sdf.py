@@ -28,11 +28,16 @@ class Field:
         return mesh_of(self.F, self.lo, self.vox)
 
     def save(self, path):
-        np.savez_compressed(path, F=self.F, lo=self.lo, vox=self.vox)
+        from .case import _savez_atomic
+        _savez_atomic(path, F=self.F, lo=self.lo, vox=self.vox)
 
     @staticmethod
     def load(path):
+        from .case import MAX_NPZ_BYTES, check_file_size
+        check_file_size(path, MAX_NPZ_BYTES, "field.npz")
         z = np.load(path)
+        if z["F"].size > 64_000_000:
+            raise ValueError(f"field grid is too large: {z['F'].size} voxels (limit 64000000)")
         return Field(z["F"], z["lo"], float(z["vox"]))
 
     def copy(self):
