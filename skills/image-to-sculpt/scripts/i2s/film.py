@@ -53,11 +53,16 @@ def job(case, width=640, turntable_frames=180, what=None):
     zoom = 0.8
     K = (fx * zoom, fy * zoom, W / 2 - fx * zoom * c[0] / c[1], H / 2 + fy * zoom * c[2] / c[1])
     cams["turntable"] = G.blender_camera(G.make_cam({}, c, K), W, H)
+    # Pre-validate the reference image through the checked opener before it is
+    # written into the job for Blender: a disallowed format or an oversized image
+    # is refused here, on the library side, not left for the Blender side to find.
+    reference = case.p("ref", "front.png")
+    open_image_checked(reference, "reference image").close()
     final = case.p("build", "final_mesh.npz")
     if not os.path.exists(final):
         final = case.p("build", "mesh.npz")
     j = {"steps": [{"path": p, "label": step_label(p)} for p in steps(case)], "final": final, "cameras": cams,
-         "center": c.tolist(), "reference": case.p("ref", "front.png"), "frames_dir": fr, "scale": sc,
+         "center": c.tolist(), "reference": reference, "frames_dir": fr, "scale": sc,
          "turntable_frames": turntable_frames, "blend": case.p("blender", "sculpt.blend"),
          "out_dir": case.p("out", mk=True), "what": what or ["timelapse", "turntable", "views", "export"]}
     path = case.p("blender", "job.json")
@@ -71,6 +76,9 @@ def run_blender(case, width=640, turntable_frames=180, what=None, log=print):
     if not exe:
         raise SystemExit("Blender not found: set $BLENDER or put blender on PATH (Blender 5.2+)")
     jp = job(case, width, turntable_frames, what)
+    # the runner validates the reference again immediately before Blender is
+    # launched, so nothing that changed on disk after job() can slip through
+    open_image_checked(case.p("ref", "front.png"), "reference image").close()
     for f in glob.glob(case.p("blender", "frames", "*.png")):
         if what is None or any(os.path.basename(f).startswith({"timelapse": "tl_", "turntable": "tt_",
                                                                "views": "view_"}.get(w, "~")) for w in what):

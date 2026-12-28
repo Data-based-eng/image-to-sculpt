@@ -25,6 +25,65 @@ os.makedirs(FR, exist_ok=True)
 MAX_NPZ_UNCOMPRESSED_BYTES = 512 * 1024 * 1024
 
 
+MAX_IMAGE_PIXELS = 40_000_000
+ALLOWED_IMAGE_FORMATS = ("PNG", "JPEG", "WEBP")
+
+
+def check_image_header(path):
+    """The local equivalent of the library's format-checked opener (case.open_image_checked),
+    duplicated here because this script runs standalone inside Blender, whose Python
+    has no PIL. It sniffs the format and the pixel dimensions from the file header
+    with the standard library only: a disallowed format, or an image over the pixel
+    cap, is refused before Blender loads anything.
+    """
+    import struct
+    with open(path, "rb") as f:
+        head = f.read(1 << 16)
+    fmt, dims = None, None
+    if head[:8] == b"\x89PNG\r\n\x1a\n" and head[12:16] == b"IHDR":
+        fmt = "PNG"
+        dims = struct.unpack(">II", head[16:24])
+    elif head[:2] == b"\xff\xd8":
+        fmt = "JPEG"
+        i = 2
+        while i + 9 < len(head):
+            if head[i] != 0xFF:
+                i += 1
+                continue
+            marker = head[i + 1]
+            if marker in (0xC0, 0xC1, 0xC2):
+                h, w = struct.unpack(">HH", head[i + 5:i + 9])
+                dims = (w, h)
+                break
+            if marker in (0xD8, 0xD9) or 0xD0 <= marker <= 0xD7:
+                i += 2
+                continue
+            seg = struct.unpack(">H", head[i + 2:i + 4])[0]
+            if seg < 2:
+                break
+            i += 2 + seg
+    elif head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        fmt = "WEBP"
+        chunk = head[12:16]
+        if chunk == b"VP8X":
+            dims = (1 + int.from_bytes(head[24:27], "little"),
+                    1 + int.from_bytes(head[27:30], "little"))
+        elif chunk == b"VP8L":
+            b = int.from_bytes(head[21:25], "little")
+            dims = (1 + (b & 0x3FFF), 1 + ((b >> 14) & 0x3FFF))
+        elif chunk == b"VP8 ":
+            w, h = struct.unpack("<HH", head[26:30])
+            dims = (w & 0x3FFF, h & 0x3FFF)
+    if fmt is None or fmt not in ALLOWED_IMAGE_FORMATS:
+        raise ValueError(f"image format is not allowed (or the header is unreadable): {path}; "
+                         f"use one of {ALLOWED_IMAGE_FORMATS}")
+    if dims is None:
+        raise ValueError(f"could not read image dimensions from the header: {path}")
+    if dims[0] * dims[1] > MAX_IMAGE_PIXELS:
+        raise ValueError(f"image has too many pixels: {dims[0]}x{dims[1]} (limit {MAX_IMAGE_PIXELS})")
+    return fmt, dims
+
+
 def load_npz_capped(path):
     """The same uncompressed-size cap the library npz loads use (case.check_npz_uncompressed),
     duplicated here because this script runs standalone inside Blender: read the zip
@@ -67,6 +126,7 @@ def setup():
     scn.collection.objects.link(cam)
     scn.camera = cam
     if JOB.get("reference"):
+        check_image_header(JOB["reference"])  # format allowlist + pixel cap, before Blender loads it
         img = bpy.data.images.load(JOB["reference"])
         cd.show_background_images = True
         bg = cd.background_images.new()
