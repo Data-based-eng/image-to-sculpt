@@ -19,12 +19,16 @@ S1, S2 = "#2a78d6", "#eb6834"
 
 
 def _mesh(path):
+    from .case import check_npz_uncompressed
+    check_npz_uncompressed(path)
     z = np.load(path)
     return z["verts"].astype(float), z["faces"].astype(np.int64)
 
 
 def hull_step(case):
     for p in sorted(glob.glob(os.path.join(case.steps_dir(), "*.npz"))):
+        from .case import check_npz_uncompressed
+        check_npz_uncompressed(p)
         z = np.load(p)
         if str(z["op"]) == "remesh":
             return p
@@ -222,6 +226,8 @@ def build(case, log=print):
              "Blender replays and renders the recorded steps and holds the final file.\n")
     if os.path.exists(case.p("synthetic_truth.npz")):
         from .synth import chamfer
+        from .case import check_npz_uncompressed
+        check_npz_uncompressed(case.p("synthetic_truth.npz"))
         Z = np.load(case.p("synthetic_truth.npz"))
         out = []
         for tag, p in (("hull", hp), ("final", fp)):

@@ -33,6 +33,8 @@ def steps(case):
 
 
 def step_label(path):
+    from .case import check_npz_uncompressed
+    check_npz_uncompressed(path)
     z = np.load(path)
     return str(z["label"])
 

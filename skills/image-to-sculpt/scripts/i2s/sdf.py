@@ -15,6 +15,9 @@ from . import geom as G
 
 class Field:
     def __init__(self, F, lo, vox):
+        from .case import MAX_VOXELS
+        if F.size > MAX_VOXELS:
+            raise ValueError(f"voxel grid is too large: {F.size} voxels (limit {MAX_VOXELS})")
         self.F, self.lo, self.vox = F.astype(np.float32), np.asarray(lo, float), float(vox)
 
     @property
@@ -35,6 +38,8 @@ class Field:
     def load(path):
         from .case import MAX_NPZ_BYTES, check_file_size
         check_file_size(path, MAX_NPZ_BYTES, "field.npz")
+        from .case import check_npz_uncompressed
+        check_npz_uncompressed(path)
         z = np.load(path)
         if z["F"].size > 64_000_000:
             raise ValueError(f"field grid is too large: {z['F'].size} voxels (limit 64000000)")
@@ -175,6 +180,10 @@ def resample(fd, vox, pad=4):
     V, _ = fd.mesh()
     lo = V.min(0) - pad * vox
     n = np.ceil((V.max(0) + pad * vox - lo) / vox).astype(int)
+    from .case import MAX_VOXELS
+    if int(np.prod(n, dtype=np.int64)) > MAX_VOXELS:
+        raise ValueError(f"resampled voxel grid would be {int(np.prod(n, dtype=np.int64))} voxels "
+                         f"(limit {MAX_VOXELS}); lower settings.res")
     idx = np.stack(np.meshgrid(*[np.arange(k) for k in n], indexing="ij"), -1).reshape(-1, 3)
     P = lo + (idx + 0.5) * vox
     c = ((P - fd.lo) / fd.vox - 0.5).T

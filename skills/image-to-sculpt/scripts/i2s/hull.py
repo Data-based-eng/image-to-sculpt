@@ -95,6 +95,10 @@ def carve(case, names, vox, lo=None, hi=None, tol_front=1.0, tol_frac=0.008, dep
     if lo is None:
         lo, hi = front_bounds(case)
     n = _grid(lo, hi, vox)
+    from .case import MAX_VOXELS
+    if int(np.prod(n, dtype=np.int64)) > MAX_VOXELS:
+        raise ValueError(f"carve voxel grid would be {int(np.prod(n, dtype=np.int64))} voxels "
+                         f"(limit {MAX_VOXELS}); lower settings.hull_res / res")
     T = case.front()
     W, H = case.size
     tests = [("front silhouette", case.cam("front"), mask_sdf(T["mask"]), tol_front)]

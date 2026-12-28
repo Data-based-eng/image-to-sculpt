@@ -57,7 +57,7 @@ def cmd_doctor(a):
     else:
         say("  MISSING blender (set $BLENDER): needed for `blender` and `film`")
     say(f"  {'ok  ' if shutil.which('ffmpeg') else 'MISSING'} ffmpeg")
-    say(f"  {'ok  ' if falio.have_key() else 'missing'} FAL_KEY {'(set; not shown)' if falio.have_key() else '(offline: alpha-mask inputs and imported views only)'}")
+    say(f"  {'ok  ' if falio.have_key() else 'missing'} FAL_KEY {'(set; not shown; spending still needs --allow-spend per invocation)' if falio.have_key() else '(offline: alpha-mask inputs and imported views only)'}")
     return 0 if ok else 1
 
 
@@ -72,13 +72,21 @@ def cmd_new(a):
         f"{'alpha cut-out' if c.cfg['input']['has_alpha_cutout'] else 'no alpha'}")
 
 
+def _spend(a):
+    """Per-invocation spend opt-in: in memory only, never saved to the case."""
+    if getattr(a, "allow_spend", False):
+        falio.enable_spend(getattr(a, "spend_limit", None))
+
+
 def cmd_prep(a):
+    _spend(a)
     from i2s.inputs import prep
     f = prep(Case(a.case), a.select, a.restyle)
     say(json.dumps({k: v for k, v in f.items() if k != "K"}, indent=1))
 
 
 def cmd_views(a):
+    _spend(a)
     from i2s import inputs
     c = Case(a.case)
     if a.import_dir:
@@ -92,6 +100,7 @@ def cmd_views(a):
 
 
 def cmd_parts(a):
+    _spend(a)
     from i2s.inputs import parts
     say(parts(Case(a.case), a.prompt or (), a.box or ()))
 
@@ -187,7 +196,7 @@ def run_all(c, log=say, quick=False):
     if "prep" not in st:
         log("== prep")
         inputs.prep(c)
-    if not c.cfg.get("views") and falio.have_key() and c.cfg["settings"].get("generate_views", True):
+    if not c.cfg.get("views") and falio.online() and c.cfg["settings"].get("generate_views", True):
         log("== views")
         inputs.generate(c, c.cfg["settings"].get("view_set", "standard"))
     if "hull" not in st:
@@ -225,6 +234,7 @@ def run_all(c, log=say, quick=False):
 
 
 def cmd_run(a):
+    _spend(a)
     run_all(Case(a.case), quick=a.quick)
 
 
@@ -277,6 +287,11 @@ def main(argv=None):
     p.add_argument("case")
     p.add_argument("--select", help="text prompt to pick one subject in a busy image (SAM-3)")
     p.add_argument("--restyle", action="store_true", help="drawing/sketch: make a 3D render of it first")
+    p.add_argument("--allow-spend", action="store_true",
+                   help="opt in to fal spending for this invocation only (FAL_KEY alone never spends)")
+    p.add_argument("--spend-limit", type=float,
+                   help="operator budget clamp in USD for this invocation; the effective budget is the "
+                        "smaller of this and the case budget")
     p.set_defaults(fn=cmd_prep)
     p = sp.add_parser("views")
     p.add_argument("case")
@@ -285,11 +300,18 @@ def main(argv=None):
     p.add_argument("--no-holdout", action="store_true")
     p.add_argument("--import", dest="import_dir", help="folder of your own views (photos/renders of the subject)")
     p.add_argument("--holdout", help="with --import: the file to hold out")
+    p.add_argument("--allow-spend", action="store_true",
+                   help="opt in to fal spending for this invocation only (needed to generate views, or for "
+                        "the paid mask/normals helpers on imported views)")
+    p.add_argument("--spend-limit", type=float, help="operator budget clamp in USD for this invocation")
     p.set_defaults(fn=cmd_views)
     p = sp.add_parser("parts")
     p.add_argument("case")
     p.add_argument("--prompt", action="append")
     p.add_argument("--box", action="append", help="label:x0,y0,x1,y1")
+    p.add_argument("--allow-spend", action="store_true",
+                   help="opt in to fal spending for this invocation only (text prompts use SAM-3)")
+    p.add_argument("--spend-limit", type=float, help="operator budget clamp in USD for this invocation")
     p.set_defaults(fn=cmd_parts)
     for name, fn in (("hull", cmd_hull), ("finish", cmd_finish), ("report", cmd_report), ("film", cmd_film),
                      ("status", cmd_status)):
@@ -337,6 +359,10 @@ def main(argv=None):
     p = sp.add_parser("run")
     p.add_argument("case")
     p.add_argument("--quick", action="store_true", help="2 passes per stage, small renders (a smoke test)")
+    p.add_argument("--allow-spend", action="store_true",
+                   help="opt in to fal spending for this invocation only (prep maps and generated views); "
+                        "without it, run spends nothing")
+    p.add_argument("--spend-limit", type=float, help="operator budget clamp in USD for this invocation")
     p.set_defaults(fn=cmd_run)
     p = sp.add_parser("demo")
     p.add_argument("dir")
