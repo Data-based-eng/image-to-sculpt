@@ -180,10 +180,8 @@ def resample(fd, vox, pad=4):
     V, _ = fd.mesh()
     lo = V.min(0) - pad * vox
     n = np.ceil((V.max(0) + pad * vox - lo) / vox).astype(int)
-    from .case import MAX_VOXELS
-    if int(np.prod(n, dtype=np.int64)) > MAX_VOXELS:
-        raise ValueError(f"resampled voxel grid would be {int(np.prod(n, dtype=np.int64))} voxels "
-                         f"(limit {MAX_VOXELS}); lower settings.res")
+    from .case import check_voxel_total
+    check_voxel_total(n, "resampled voxel grid")
     idx = np.stack(np.meshgrid(*[np.arange(k) for k in n], indexing="ij"), -1).reshape(-1, 3)
     P = lo + (idx + 0.5) * vox
     c = ((P - fd.lo) / fd.vox - 0.5).T

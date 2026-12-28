@@ -15,7 +15,7 @@ from PIL import Image
 from scipy import ndimage as ndi
 
 from . import falio
-from .case import (MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS, _savez_atomic, check_file_size,
+from .case import (MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS, _savez_atomic, check_file_size, open_image_checked,
                    normalise_input, safe_label, validate_name)
 
 LOCK = threading.Lock()
@@ -25,13 +25,7 @@ MAX_PLY_BYTES = 256 * 1024 * 1024
 
 def _open_image_capped(path):
     check_file_size(path, MAX_IMAGE_BYTES, "image")
-    im = Image.open(path)
-    from .case import ALLOWED_IMAGE_FORMATS
-    if (im.format or "").upper() not in ALLOWED_IMAGE_FORMATS:
-        raise ValueError(f"image format {im.format!r} is not allowed; use one of {ALLOWED_IMAGE_FORMATS}")
-    if im.size[0] * im.size[1] > MAX_IMAGE_PIXELS:
-        raise ValueError(f"image has too many pixels: {im.size[0]}x{im.size[1]} (limit {MAX_IMAGE_PIXELS})")
-    return im
+    return open_image_checked(path)
 
 # ----------------------------------------------------------------------------- decoding helpers
 
@@ -120,7 +114,7 @@ def prep(case, select=None, restyle=False, fov_deg=40.0):
     if restyle:
         orig = case.p("ref", "front_original.png")
         if not os.path.exists(orig):
-            Image.open(front).save(orig)
+            open_image_checked(front).save(orig)
         falio.check_budget(case, falio.PRICE["google/nano-banana-2.1/edit"], "restyle drawing -> 3D render")
         r = falio.call(case, "google/nano-banana-2.1/edit", {
             "prompt": f"Turn this into a clean 3D render of the same {case.subject}: the same pose, proportions, "
@@ -130,7 +124,7 @@ def prep(case, select=None, restyle=False, fov_deg=40.0):
             "num_images": 1, "output_format": "png"}, "restyle drawing -> 3D render",
             os.path.join(raw, "restyle.json"))
         falio.download(r["images"][0]["url"], os.path.join(raw, "restyle.png"))
-        Image.open(os.path.join(raw, "restyle.png")).convert("RGB").resize((W, H), Image.LANCZOS).save(front)
+        open_image_checked(os.path.join(raw, "restyle.png")).convert("RGB").resize((W, H), Image.LANCZOS).save(front)
     # A key alone is not enough: without this invocation's --allow-spend opt-in,
     # prep runs fully offline (alpha mask / local maps) and spends nothing.
     online = falio.online()
@@ -182,7 +176,7 @@ def prep(case, select=None, restyle=False, fov_deg=40.0):
     if "normals" in res:
         falio.download(res["normals"]["image"]["url"], os.path.join(raw, "marigold_normals.png"))
         ncam = normals_png(os.path.join(raw, "marigold_normals.png"), (W, H))
-        Image.open(os.path.join(raw, "marigold_normals.png")).convert("RGB").resize((W, H)).save(
+        open_image_checked(os.path.join(raw, "marigold_normals.png")).convert("RGB").resize((W, H)).save(
             case.p("ref", "front_normals.png"))
     else:
         ncam = np.zeros((H, W, 3), np.float32)
@@ -316,7 +310,7 @@ def _helpers(case, name):
     m = largest_blob(mask_png(os.path.join(raw, f"{name}_mask.png"), (W, H)))
     Image.fromarray(m.astype(np.uint8) * 255).save(case.p("views", f"{name}_mask.png"))
     falio.download(rn["image"]["url"], os.path.join(raw, f"{name}_normals.png"))
-    Image.open(os.path.join(raw, f"{name}_normals.png")).convert("RGB").resize((W, H), Image.BILINEAR).save(
+    open_image_checked(os.path.join(raw, f"{name}_normals.png")).convert("RGB").resize((W, H), Image.BILINEAR).save(
         case.p("views", f"{name}_normals.png"))
 
 
@@ -330,7 +324,7 @@ def _gen_one(case, url, az, el, role):
         "num_images": 1, "output_format": "png", "limit_generations": False},
         f"view {name}", os.path.join(raw, f"{name}.json"), LOCK)
     falio.download(r["images"][0]["url"], os.path.join(raw, f"{name}.png"))
-    Image.open(os.path.join(raw, f"{name}.png")).convert("RGB").resize((W, H), Image.LANCZOS).save(
+    open_image_checked(os.path.join(raw, f"{name}.png")).convert("RGB").resize((W, H), Image.LANCZOS).save(
         case.p("views", f"{name}.png"))
     _helpers(case, name)
     with LOCK:
@@ -412,7 +406,7 @@ def import_views(case, folder, holdout=None):
         if have_mask:
             Image.fromarray(largest_blob(m).astype(np.uint8) * 255).save(case.p("views", f"{name}_mask.png"))
         if os.path.exists(nfile):
-            Image.open(nfile).convert("RGB").resize((W, H)).save(case.p("views", f"{name}_normals.png"))
+            open_image_checked(nfile).convert("RGB").resize((W, H)).save(case.p("views", f"{name}_normals.png"))
         if (not have_mask or not os.path.exists(nfile)) and falio.online():
             _helpers(case, name)
         case.cfg.setdefault("views", {})[name] = {
